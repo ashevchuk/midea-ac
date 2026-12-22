@@ -57,7 +57,6 @@ this file is reference material.
 | **`ac.pl`** | Everyday control over the local network. Start here. | No |
 | **`ac-ng.pl`** + `lua/download_and_bundle.pl` | Same local control, but using the exact protocol script Midea issues for *your* model: more fields, model-accurate behavior. See [Your own AC model](#your-own-ac-model). | Only once, to download the script |
 | **`ac-check.pl`** | Cloud diagnostics (iCheck), appliance list, protocol script download. | Yes |
-| **`ac-cloud.pl`** | **Experimental, not confirmed working.** For newer modules that refuse local control without cloud-issued keys (LAN V3). | Yes |
 
 `ac.pl` and `ac-ng.pl` both talk to the unit the same way (LAN V2 with the
 default key). If a unit does not answer `ac.pl` at all, `ac-ng.pl` will not
@@ -185,8 +184,9 @@ executable (common after a ZIP download or copying files). Either run
 
 **`--get` says `timeout` or `no response`, but the IP is right.** Newer
 Wi‑Fi modules use LAN V3, which only accepts connections with keys issued by
-Midea's cloud. Neither `ac.pl` nor `ac-ng.pl` support that. `ac-cloud.pl` is
-an experimental attempt; see [Cloud + LAN V3](#cloud--lan-v3-ac-cloudpl--experimental).
+Midea's cloud. Neither `ac.pl` nor `ac-ng.pl` support that. Experimental,
+unconfirmed work on LAN V3 lives in the `lan-v3-wip` branch; if you have such
+a unit and can test it, contributions are welcome.
 
 **I want to see what is going on.** Add `--debug`: raw protocol packets (hex)
 and decoded field values are printed to stderr.
@@ -195,8 +195,8 @@ and decoded field values are printed to stderr.
 ac.pl --ip 192.168.1.2 --get --debug
 ```
 
-**Is it safe to give the scripts my Midea password?** Only `ac-check.pl`,
-`ac-cloud.pl` and `lua/download_and_bundle.pl` need it, and they send it only
+**Is it safe to give the scripts my Midea password?** Only `ac-check.pl`
+and `lua/download_and_bundle.pl` need it, and they send it only
 to the cloud servers the official app uses (`*.appsmb.com`). `ac.pl` and the bundled `ac-*.pl` scripts never need
 it. Pass credentials through `MIDEA_EMAIL` / `MIDEA_PASSWORD` or flags; never
 write them into the scripts.
@@ -290,10 +290,9 @@ ac-ng.pl --ip 192.168.1.2 --lua T_..._2024013001.lua --get
 - Perl 5.10+
 - Standard core modules only: `IO::Socket`, `Socket`, `POSIX`, `List::Util`
 
-**`ac-check.pl` / `ac-cloud.pl` / `lua/download_and_bundle.pl` (cloud):**
+**`ac-check.pl` / `lua/download_and_bundle.pl` (cloud):**
 - Perl 5.10+, `openssl`, `curl`
 - `MIME::Base64`, `File::Temp`, `Getopt::Long` (core)
-- `ac-cloud.pl` also needs `IO::Socket` / `Socket` for LAN V3
 
 ### Exit code for scripting
 
@@ -385,51 +384,3 @@ ac-check.pl --device-id <APPLIANCE_ID> --start --more
 | `--debug` | Redacted request/response on stderr |
 
 `--region` can be omitted: the script probes MAS hosts (US is tried first).
-
-### Cloud + LAN V3 (`ac-cloud.pl`) — experimental
-
-For Wi‑Fi modules that speak **LAN V3** (`0x8370`): the local session is
-locked to a cloud-issued `token`/`key`, so the default AES key used by
-`ac.pl` is not enough. This script logs into SmartHome, fetches those keys,
-and does the V3 handshake on port `6444`.
-
-None of this has been run against a real V3-locked unit. **`--get` still
-only prints the raw response as hex** (`V3 response (N bytes): <hex>`),
-with no field decoding into power/mode/temperature/etc. If you have a V3
-unit and can confirm the handshake/query now succeed, or want to add field
-decoding, a PR would be very welcome.
-
-If your unit already answers **V2** with the default key (most older /
-unbound modules; check with `ac.pl --ip <addr> --get`), use **`ac.pl`**
-instead.
-
-```sh
-# List appliances
-ac-cloud.pl --user EMAIL --pass PASS --list
-
-# Fetch V3 token/key for an appliance (prints hex)
-ac-cloud.pl --user EMAIL --pass PASS --device-id <APPLIANCE_ID> --token
-
-# V3 handshake + status over LAN (cloud login to obtain keys)
-ac-cloud.pl --ip 192.168.1.2 --device-id <APPLIANCE_ID> \
-  --user EMAIL --pass PASS --get
-
-# Same with keys already known (no login)
-ac-cloud.pl --ip 192.168.1.2 --token-hex <TOKEN> --key-hex <KEY> --get
-
-# Last-resort try of midealan preset keys (no cloud)
-ac-cloud.pl --ip 192.168.1.2 --preset-keys --get
-```
-
-| Option | Description |
-|--------|-------------|
-| `--user EMAIL` / `--pass PASS` | Cloud credentials (or `MIDEA_EMAIL` / `MIDEA_PASSWORD`) |
-| `--list` | List cloud appliances |
-| `--device-id ID` | Appliance id (from `--list`) |
-| `--token` | Print cloud V3 `token`/`key` hex for `--device-id` |
-| `--ip HOST` | Device LAN address (port 6444) |
-| `--get` | V3 authenticate + status query |
-| `--token-hex` / `--key-hex` | Use known keys instead of fetching from cloud |
-| `--preset-keys` | Try built-in midealan default keys (no cloud) |
-| `--region R` | `us` / `eu` / … (optional; omit to auto-probe) |
-| `--debug` | Redacted protocol dump on stderr |
