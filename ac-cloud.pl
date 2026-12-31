@@ -22,6 +22,7 @@ use File::Temp     ();
 use MIME::Base64   ();
 use IO::Socket     ();
 use Socket         ();
+use Time::HiRes    ();
 
 use constant {
     APP_ID   => '1010',
@@ -30,6 +31,11 @@ use constant {
     HMAC_KEY => 'PROD_VnoClJI9aikS8dyy',
     PORT     => 6444,
     TIMEOUT  => 8,
+
+    # Pause between the handshake and the first encrypted command: a
+    # command sent immediately after the session key is derived can be
+    # ignored by the module.
+    POST_HANDSHAKE_DELAY => 0.25,
 
     # 8370 msg types (msmart / midealan)
     MSG_HANDSHAKE_REQ => 0x0,
@@ -353,10 +359,15 @@ sub get_udp_id {
     return unpack( 'H*', pack( 'C*', @d[ 0 .. 15 ] ) );
 }
 
+# The cloud can return a token/key pair for each udpId serialisation,
+# but only one of them authenticates with the module, so all of them are
+# returned in the order they are tried.
+my %UDP_ID_METHOD_NAME = ( 1 => 'big', 2 => 'little' );
+
 sub get_cloud_token {
     my ($appliance_id) = @_;
-    my %out;
-    for my $method ( 1, 2 ) {    # BIG, LITTLE (midealan get_cloud_keys)
+    my @out;
+    for my $method ( 2, 1 ) {
         my $udp = get_udp_id( $appliance_id, $method );
         my $g = general_data();
         $g->{udpid}          = $udp;
@@ -367,13 +378,14 @@ sub get_cloud_token {
             my $c = '{' . $1 . '}';
             my $u = json_get( $c, 'udpId' ) // '';
             next unless lc($u) eq lc($udp);
-            $out{$method} = {
-                token => lc( json_get( $c, 'token' ) // '' ),
-                key   => lc( json_get( $c, 'key' )   // '' ),
+            push @out, {
+                method => $UDP_ID_METHOD_NAME{$method},
+                token  => lc( json_get( $c, 'token' ) // '' ),
+                key    => lc( json_get( $c, 'key' )   // '' ),
             };
         }
     }
-    return \%out;
+    return \@out;
 }
 
 # --- AES-128-CBC via openssl (IV = 16 zero bytes) ---
@@ -565,6 +577,7 @@ sub v3_handshake {
     $TCP_KEY = $plain ^ $key;
     $REQ_COUNT = 0;
     dbg( 'tcp_key', unpack( 'H*', $TCP_KEY ) );
+    Time::HiRes::sleep(POST_HANDSHAKE_DELAY);
     return 1;
 }
 
@@ -595,6 +608,7 @@ sub v3_handshake {
 # past index 2). That produced a 29-byte frame with the wrong length
 # byte and no message-ID/CRC8/checksum trailer at all.
 sub v2_status_packet {
+    my ($appliance_id) = @_;
     my @header = ( 0xaa, 0x20, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03 );
     my @query_body = ( 0x81, 0x00, 0xff, (0x00) x 16 );
     my $message_id = 1;
@@ -624,31 +638,102 @@ sub v2_status_packet {
     # byte left 0 — i.e. low byte first — not pack('n', ...) (big-endian),
     # which was putting the length in the wrong byte position entirely.
     substr( $body_wire, 4, 2, pack( 'v', $len ) );
+    substr( $body_wire, 12, 8, packet_time() );
+    substr( $body_wire, 20, 8, pack( 'Q<', $appliance_id // 0 ) );
     my $md = md5_bin( $body_wire . KEY_SIGN );
     return $body_wire . $md;
 }
 
+# UTC time as the 5A5A header carries it in bytes 12..19, one decimal
+# field per byte from the least significant: hundredths of a second,
+# seconds, minutes, hours, day, month, year % 100, year / 100.
+sub packet_time {
+    my ($now) = @_;
+    $now //= Time::HiRes::time();
+    my @t = gmtime int $now;
+    my $year = $t[5] + 1900;
+    my $hundredths = int( ( $now - int $now ) * 100 );
+    return pack( 'C8', $hundredths, @t[ 0 .. 3 ], $t[4] + 1, $year % 100, int( $year / 100 ) );
+}
+
+# 5A5A message types (bytes 2..3) that carry no reply to a command: the
+# module's heartbeat echo and its padding frames.
+my %NON_REPLY_5A5A_TYPE = map { $_ => 1 } ( "\x01\x10", "\x01\x00" );
+
+# Unwraps a 5A5A reply: checks its length field and MD5 trailer and
+# decrypts the AA frame inside.
+sub decode_5a5a {
+    my ($pkt) = @_;
+    die "not a 5A5A packet\n" unless substr( $pkt, 0, 2 ) eq "\x5a\x5a";
+    die "short 5A5A packet\n" if length($pkt) < 56;
+    my $declared = unpack( 'v', substr( $pkt, 4, 2 ) );
+    die "5A5A length field $declared, packet is " . length($pkt) . "\n"
+      unless $declared == length($pkt);
+    my $body = substr( $pkt, 0, -16 );
+    die "5A5A checksum mismatch\n" unless md5_bin( $body . KEY_SIGN ) eq substr( $pkt, -16 );
+    return aes_ecb( 0, LAN_KEY, substr( $body, 40 ) );
+}
+
+# Sends a 5A5A packet inside the 8370 layer and returns the first 5A5A
+# packet that answers it, skipping heartbeat echoes and padding frames
+# the module may send on the same session.
 sub v3_request {
     my ( $sock, $v2packet ) = @_;
     my $pkt = encode_8370( $v2packet, MSG_ENC_REQUEST );
     dbg( 'V3 TX', unpack( 'H*', $pkt ) );
     $sock->send($pkt) == length($pkt) or die "send: $!\n";
     my $buf = '';
+    my $reply;
     eval {
         local $SIG{ALRM} = sub { die "timeout\n" };
         alarm TIMEOUT;
-        while (1) {
-            my $n = $sock->sysread( my $chunk, 512 );
-            die "no response\n" unless defined $n && $n > 0;
-            $buf .= $chunk;
-            last if length($buf) >= 8 && length($buf) >= ( unpack( 'n', substr( $buf, 2, 2 ) ) + 8 );
+        until ( defined $reply ) {
+            while ( length($buf) < 8 || length($buf) < unpack( 'n', substr( $buf, 2, 2 ) ) + 8 ) {
+                my $n = $sock->sysread( my $chunk, 512 );
+                die "no response\n" unless defined $n && $n > 0;
+                $buf .= $chunk;
+            }
+            my $total = unpack( 'n', substr( $buf, 2, 2 ) ) + 8;
+            my $frame = substr( $buf, 0, $total, '' );
+            dbg( 'V3 RX', unpack( 'H*', $frame ) );
+            my $payload = decode_8370_one($frame);
+            die "device returned ERROR\n" if $payload eq 'ERROR';
+            if ( length($payload) < 56 || $NON_REPLY_5A5A_TYPE{ substr( $payload, 2, 2 ) } ) {
+                dbg( 'V3 skip', unpack( 'H*', $payload ) );
+                next;
+            }
+            $reply = $payload;
         }
         alarm 0;
     };
     alarm 0;
-    die "recv: $@\n" if $@;
-    dbg( 'V3 RX', unpack( 'H*', $buf ) );
-    return decode_8370_one($buf);
+    die "recv: $@" if $@;
+    return $reply;
+}
+
+# Authenticates with each token/key candidate in turn, on a fresh
+# connection each time, until the module accepts one; then queries the
+# state and returns the decrypted AA reply frame.
+sub v3_get_status {
+    my ( $candidates, $connect, $appliance_id ) = @_;
+    for my $i ( 0 .. $#$candidates ) {
+        my $c    = $candidates->[$i];
+        my $sock = $connect->();
+        my $ok   = eval { v3_handshake( $sock, $c->{token}, $c->{key} ); 1 };
+        unless ($ok) {
+            my $err = $@;
+            $sock->close;
+            die $err if $err !~ /handshake ERROR/ || $i == $#$candidates;
+            dbg( 'V3 auth', "rejected token ($c->{method}), trying the next one" );
+            next;
+        }
+        my $reply = eval { v3_request( $sock, v2_status_packet($appliance_id) ) };
+        my $err   = $@;
+        $sock->close;
+        die $err unless defined $reply;
+        return decode_5a5a($reply);
+    }
+    die "no token/key candidates\n";
 }
 
 sub tcp_connect {
@@ -693,6 +778,7 @@ unless ( $opt{list} || $opt{token} || $opt{get} ) {
 }
 
 my ( $token_hex, $key_hex ) = ( $opt{'token-hex'}, $opt{'key-hex'} );
+my $candidates;
 
 if ( $opt{'preset-keys'} ) {
     $token_hex = PRESET_TOKEN;
@@ -733,43 +819,33 @@ if ( $opt{list} ) {
 
 if ( $opt{token} ) {
     die "--device-id required\n" unless $opt{'device-id'};
-    my $toks = get_cloud_token( $opt{'device-id'} );
-    if ( !keys %$toks ) {
+    $candidates = get_cloud_token( $opt{'device-id'} );
+    if ( !@$candidates ) {
         print "No token returned for appliance $opt{'device-id'}\n";
         exit 1;
     }
-    for my $m ( sort keys %$toks ) {
-        print "method $m:\n";
-        print "  token: $toks->{$m}{token}\n";
-        print "  key:   $toks->{$m}{key}\n";
-        $token_hex //= $toks->{$m}{token};
-        $key_hex   //= $toks->{$m}{key};
+    for my $c (@$candidates) {
+        print "method $c->{method}:\n";
+        print "  token: $c->{token}\n";
+        print "  key:   $c->{key}\n";
     }
 }
 
 if ( $opt{get} ) {
     die "--ip required\n" unless $opt{ip};
-    if ( !$token_hex && $opt{'device-id'} && $ACCESS_TOKEN ) {
-        my $toks = get_cloud_token( $opt{'device-id'} );
-        for my $m ( sort keys %$toks ) {
-            $token_hex = $toks->{$m}{token};
-            $key_hex   = $toks->{$m}{key};
-            last;
-        }
+    if ( $token_hex && $key_hex ) {
+        $candidates = [ { method => 'given', token => $token_hex, key => $key_hex } ];
+    }
+    elsif ( !$candidates && $opt{'device-id'} && $ACCESS_TOKEN ) {
+        $candidates = get_cloud_token( $opt{'device-id'} );
     }
     die "need --token-hex/--key-hex or cloud --token/--device-id or --preset-keys\n"
-      unless $token_hex && $key_hex;
+      unless $candidates && @$candidates;
 
     print "Connecting to $opt{ip}:" . PORT . " (V3)...\n";
-    my $sock = tcp_connect( $opt{ip} );
-    print "Handshake...\n";
-    v3_handshake( $sock, $token_hex, $key_hex );
-    print "Status query...\n";
-    my $v2  = v2_status_packet();
-    my $rsp = v3_request( $sock, $v2 );
-    print "V3 response (" . length($rsp) . " bytes):\n";
-    print unpack( 'H*', $rsp ), "\n";
-    $sock->close();
+    my $frame = v3_get_status( $candidates, sub { tcp_connect( $opt{ip} ) }, $opt{'device-id'} );
+    print "Status reply frame (" . length($frame) . " bytes):\n";
+    print unpack( 'H*', $frame ), "\n";
 }
 
 exit 0;
