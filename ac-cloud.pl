@@ -713,7 +713,8 @@ sub v3_request {
 
 # Authenticates with each token/key candidate in turn, on a fresh
 # connection each time, until the module accepts one; then queries the
-# state and returns the decrypted AA reply frame.
+# state and returns the decrypted AA reply frame and the accepted
+# candidate.
 sub v3_get_status {
     my ( $candidates, $connect, $appliance_id ) = @_;
     for my $i ( 0 .. $#$candidates ) {
@@ -731,7 +732,7 @@ sub v3_get_status {
         my $err   = $@;
         $sock->close;
         die $err unless defined $reply;
-        return decode_5a5a($reply);
+        return ( decode_5a5a($reply), $c );
     }
     die "no token/key candidates\n";
 }
@@ -843,7 +844,8 @@ if ( $opt{get} ) {
       unless $candidates && @$candidates;
 
     print "Connecting to $opt{ip}:" . PORT . " (V3)...\n";
-    my $frame = v3_get_status( $candidates, sub { tcp_connect( $opt{ip} ) }, $opt{'device-id'} );
+    my ( $frame, $accepted ) = v3_get_status( $candidates, sub { tcp_connect( $opt{ip} ) }, $opt{'device-id'} );
+    print "The module accepted the token/key pair of method $accepted->{method}.\n";
     print "Status reply frame (" . length($frame) . " bytes):\n";
     print unpack( 'H*', $frame ), "\n";
 }

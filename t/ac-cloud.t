@@ -4,6 +4,9 @@ use warnings;
 
 use Test::More;
 use FindBin qw($Bin);
+use lib "$Bin/lib";
+
+use SimulatedV3Module qw(have_openssl serve_pair model_5a5a);
 
 # ac-cloud.pl is a script, not a module, but its CLI/Getopt/network
 # driver is guarded by `unless (caller)` precisely so this test can
@@ -99,103 +102,11 @@ is( unpack( 'H*', packet_time(1798761599.25) ), '193b3b171f0c1a14',
 }
 
 # --- the whole V3 exchange against a simulated module ---
-#
-# The module side below is written independently of ac-cloud.pl's own
-# helpers (Digest::SHA/Digest::MD5 and openssl directly) and follows the
-# protocol: 8370 frames (magic, big-endian size, 0x20, padding<<4|type,
-# 2-byte counter), a handshake answered with AES-256-CBC(random) and its
-# SHA-256 keyed by the device key, a session key of random XOR key, and
-# encrypted frames signed with SHA-256 over header and plaintext.
-
-use Digest::SHA qw(sha256);
-use Digest::MD5 qw(md5);
-use Socket;
-use IPC::Open2;
-
-sub model_openssl {
-    my ( $cipher, $decrypt, $key, $data ) = @_;
-    my @cmd = ( 'openssl', 'enc', $cipher, '-nopad', '-K', unpack( 'H*', $key ),
-        ( $cipher =~ /cbc/ ? ( '-iv', '00' x 16 ) : () ), ( $decrypt ? '-d' : () ) );
-    my $pid = open2( my $out, my $in, @cmd );
-    binmode $_ for $in, $out;
-    print {$in} $data;
-    close $in;
-    my $r = do { local $/; <$out> };
-    waitpid $pid, 0;
-    die "openssl failed\n" if $?;
-    return $r;
-}
-
-my $SIGN_KEY = 'xhdiwjnchekd4d512chdjx5d8e4c394D2D7S';
-my $LAN_KEY  = md5($SIGN_KEY);
-
-sub model_frame {
-    my ( $type, $count, $data, $tcp_key ) = @_;
-    my $padding = 0;
-    my $size    = length $data;
-    if ($tcp_key) {
-        $padding = ( 16 - ( $size + 2 ) % 16 ) % 16;
-        $data .= "\xee" x $padding;
-        $size += $padding + 32;
-    }
-    my $hdr  = pack( 'CCnCC', 0x83, 0x70, $size, 0x20, ( $padding << 4 ) | $type );
-    my $body = pack( 'n', $count ) . $data;
-    return $hdr . $body unless $tcp_key;
-    return $hdr . model_openssl( '-aes-256-cbc', 0, $tcp_key, $body ) . sha256( $hdr . $body );
-}
-
-sub model_read_frame {
-    my ($sock) = @_;
-    my $buf = '';
-    while ( length($buf) < 8 || length($buf) < unpack( 'n', substr( $buf, 2, 2 ) ) + 8 ) {
-        sysread( $sock, my $chunk, 4096 ) or die "client closed\n";
-        $buf .= $chunk;
-    }
-    return $buf;
-}
-
-sub model_5a5a {
-    my ( $type, $aa ) = @_;
-    my $pad = 16 - length($aa) % 16;
-    my $enc = model_openssl( '-aes-128-ecb', 0, $LAN_KEY, $aa . chr($pad) x $pad );
-    my $pkt = "\x5a\x5a" . $type . pack( 'v', 40 + length($enc) + 16 ) . "\x00" x 34 . $enc;
-    return $pkt . md5( $pkt . $SIGN_KEY );
-}
-
-my $REPLY_AA = pack( 'H*', 'aa23ac00000000000203c00044667f7f00000000004fff080007000000000000000086e1' );
-
-# Serves one connection; reports what it saw through $report.
-sub model_module {
-    my ( $sock, $device_key, $accepted_token, $report ) = @_;
-    my $hs = model_read_frame($sock);
-    my $token = substr( $hs, 8 );
-    if ( $token ne $accepted_token ) {
-        syswrite $sock, model_frame( 1, 0, 'ERROR' );
-        print {$report} "rejected\n";
-        return;
-    }
-    my $random = pack( 'C*', map { int rand 256 } 1 .. 32 );
-    syswrite $sock, model_frame( 1, 0, model_openssl( '-aes-256-cbc', 0, $device_key, $random ) . sha256($random) );
-    my $tcp_key = $random ^ $device_key;
-
-    my $req = model_read_frame($sock);
-    my ( $size, $b5 ) = ( unpack( 'n', substr( $req, 2, 2 ) ), ord substr( $req, 5, 1 ) );
-    my $plain = model_openssl( '-aes-256-cbc', 1, $tcp_key, substr( $req, 6, $size + 2 - 32 ) );
-    my $signed = sha256( substr( $req, 0, 6 ) . $plain ) eq substr( $req, -32 ) ? 1 : 0;
-    my $pkt = substr( $plain, 2, length($plain) - 2 - ( $b5 >> 4 ) );
-    my $md5_ok = md5( substr( $pkt, 0, -16 ) . $SIGN_KEY ) eq substr( $pkt, -16 ) ? 1 : 0;
-    my $aa = model_openssl( '-aes-128-ecb', 1, $LAN_KEY, substr( $pkt, 40, -16 ) );
-    $aa = substr( $aa, 0, -ord substr( $aa, -1 ) );
-    printf {$report} "accepted counter=%d signed=%d md5=%d id=%s query=%s\n",
-      unpack( 'n', $plain ), $signed, $md5_ok, unpack( 'Q<', substr( $pkt, 20, 8 ) ), unpack( 'H*', $aa );
-
-    syswrite $sock, model_frame( 6, 1, model_5a5a( "\x01\x10", "\xaa" x 8 ), $tcp_key );
-    syswrite $sock, model_frame( 3, 2, model_5a5a( "\x01\x11", $REPLY_AA ), $tcp_key );
-}
 
 SKIP: {
-    skip 'openssl not available', 7 unless grep { -x "$_/openssl" } split /:/, $ENV{PATH};
+    skip 'openssl not available', 8 unless have_openssl();
 
+    my $REPLY_AA = pack( 'H*', 'aa23ac00000000000203c00044667f7f00000000004fff080007000000000000000086e1' );
     my $device_key = pack( 'C*', map { int rand 256 } 1 .. 32 );
     my $good       = pack( 'C*', map { int rand 256 } 1 .. 64 );
     my $bad        = pack( 'C*', map { int rand 256 } 1 .. 64 );
@@ -207,41 +118,31 @@ SKIP: {
     pipe( my $report_r, my $report_w ) or die $!;
     my @kids;
     my $connect = sub {
-        socketpair( my $ours, my $theirs, AF_UNIX, SOCK_STREAM, PF_UNSPEC ) or die $!;
-        my $pid = fork // die $!;
-        if ( !$pid ) {
-            close $ours;
-            close $report_r;
-            $report_w->autoflush(1);
-            model_module( $theirs, $device_key, $good, $report_w );
-            exit 0;
-        }
-        push @kids, $pid;
-        close $theirs;
-        return bless $ours, 'IO::Socket';
+        serve_pair( key => $device_key, token => $good, reply => sub { $REPLY_AA },
+            report => $report_w, kids => \@kids );
     };
 
-    my $frame = eval { v3_get_status( \@candidates, $connect, 21990232562018 ) };
+    my ( $frame, $accepted ) = eval { v3_get_status( \@candidates, $connect, 21990232562018 ) };
     is( $@, '', 'v3_get_status: completes against the simulated module' );
+    is( $accepted && $accepted->{method}, 'big', 'v3_get_status: names the candidate the module accepted' );
+    my $only_bad = eval { v3_get_status( [ $candidates[0] ], $connect, 1 ); 1 };
+    my $bad_err  = $@;
     close $report_w;
     waitpid $_, 0 for @kids;
     my @seen = <$report_r>;
 
-    is( scalar @kids, 2, 'v3_get_status: opens a fresh connection for the second candidate' );
+    is( scalar @kids, 3, 'v3_get_status: opens a fresh connection for the second candidate' );
     is( $seen[0], "rejected\n", 'v3_get_status: the first (wrong) token is rejected by the module' );
-    like( $seen[1], qr/^accepted counter=0 signed=1 md5=1 id=21990232562018 query=aa20ac/,
-        'v3_get_status: the query arrives signed, with counter 0, a valid 5A5A checksum and the appliance id' );
+    like( $seen[2], qr/^request counter=0 signed=1 md5=1 id=21990232562018 year=20\d\d query=aa20ac/,
+        'v3_get_status: the query arrives signed, with counter 0, a valid 5A5A checksum, the appliance id and the time' );
     is( unpack( 'H*', $frame // '' ), unpack( 'H*', $REPLY_AA ),
         'v3_get_status: skips the heartbeat echo and returns the decrypted reply frame' );
+    like( $bad_err, qr/handshake ERROR/, 'v3_get_status: reports the rejection when no candidate is accepted' );
 
     my $tampered = model_5a5a( "\x01\x11", $REPLY_AA );
     substr( $tampered, 50, 1 ) ^= "\x01";
     ok( !eval { decode_5a5a($tampered); 1 } && $@ =~ /checksum mismatch/,
         'decode_5a5a: rejects a reply whose MD5 trailer does not match' );
-
-    my $only_bad = eval { v3_get_status( [ $candidates[0] ], $connect, 1 ); 1 };
-    like( $@, qr/handshake ERROR/, 'v3_get_status: reports the rejection when no candidate is accepted' );
-    waitpid $_, 0 for @kids;
 }
 
 done_testing;

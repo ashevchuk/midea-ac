@@ -57,11 +57,11 @@ this file is reference material.
 | **`ac.pl`** | Everyday control over the local network. Start here. | No |
 | **`ac-ng.pl`** + `lua/download_and_bundle.pl` | Same local control, but using the exact protocol script Midea issues for *your* model: more fields, model-accurate behavior. See [Your own AC model](#your-own-ac-model). | Only once, to download the script |
 | **`ac-check.pl`** | Cloud diagnostics (iCheck), appliance list, protocol script download. | Yes |
-| **`ac-cloud.pl`** | **Experimental, not confirmed working.** For newer modules that refuse local control without cloud-issued keys (LAN V3). | Yes |
+| **`ac-cloud.pl`** | **Experimental, not confirmed working.** Gets the cloud-issued keys that newer modules (LAN V3) require; `ac-ng.pl` and the bundled scripts then use them for local control. | Yes |
 
 `ac.pl` and `ac-ng.pl` both talk to the unit the same way (LAN V2 with the
-default key). If a unit does not answer `ac.pl` at all, `ac-ng.pl` will not
-work either; see [Troubleshooting](#troubleshooting).
+default key). If a unit does not answer `ac.pl` at all, it may be a LAN V3
+module; see [Troubleshooting](#troubleshooting).
 
 Other brands built on the same Midea Wi‑Fi modules may work too (Idea, Bek,
 Electrolux, Carrier, Toshiba, Neoclima, etc.). If the unit is controlled by
@@ -185,8 +185,9 @@ executable (common after a ZIP download or copying files). Either run
 
 **`--get` says `timeout` or `no response`, but the IP is right.** Newer
 Wi‑Fi modules use LAN V3, which only accepts connections with keys issued by
-Midea's cloud. Neither `ac.pl` nor `ac-ng.pl` support that. `ac-cloud.pl` is
-an experimental attempt; see [Cloud + LAN V3](#cloud--lan-v3-ac-cloudpl--experimental).
+Midea's cloud. `ac.pl` does not support that; `ac-cloud.pl` together with
+`ac-ng.pl` or a bundled script is an experimental attempt; see
+[Cloud + LAN V3](#cloud--lan-v3-ac-cloudpl--experimental).
 
 **I want to see what is going on.** Add `--debug`: raw protocol packets (hex)
 and decoded field values are printed to stderr.
@@ -390,14 +391,27 @@ ac-check.pl --device-id <APPLIANCE_ID> --start --more
 
 For Wi‑Fi modules that speak **LAN V3** (`0x8370`): the local session is
 locked to a cloud-issued `token`/`key`, so the default AES key used by
-`ac.pl` is not enough. This script logs into SmartHome, fetches those keys,
-and does the V3 handshake on port `6444`.
+`ac.pl` is not enough. `ac-cloud.pl` logs into SmartHome and fetches those
+keys; `ac-ng.pl` and the bundled `ac-*.pl` scripts then do the V3 handshake
+on port `6444` and run their usual `--get`/`--set` over it.
 
-None of this has been run against a real V3-locked unit. **`--get` still
-only prints the raw response as hex** (`V3 response (N bytes): <hex>`),
-with no field decoding into power/mode/temperature/etc. If you have a V3
-unit and can confirm the handshake/query now succeed, or want to add field
-decoding, a PR would be very welcome.
+The cloud issues two token/key pairs per appliance, and only one of them
+works with the module:
+
+1. `ac-cloud.pl --get` tries both, reports which one the module accepted
+   and prints the status reply frame as hex.
+2. `ac-cloud.pl --token` prints both pairs; pass the accepted one, with
+   the appliance id, to `ac-ng.pl` or your bundled script:
+
+   ```sh
+   ./ac-T_0000_AC_xxx.pl --ip 192.168.1.2 --get \
+     --token <TOKEN> --key <KEY> --device-id <APPLIANCE_ID>
+   ```
+
+None of this has been run against a real V3-locked unit; it is tested
+against a simulated module only. If you have a V3 unit and can confirm it
+works (or report what fails, with `--debug`), a PR or an issue would be
+very welcome.
 
 If your unit already answers **V2** with the default key (most older /
 unbound modules; check with `ac.pl --ip <addr> --get`), use **`ac.pl`**
@@ -428,7 +442,7 @@ ac-cloud.pl --ip 192.168.1.2 --preset-keys --get
 | `--device-id ID` | Appliance id (from `--list`) |
 | `--token` | Print cloud V3 `token`/`key` hex for `--device-id` |
 | `--ip HOST` | Device LAN address (port 6444) |
-| `--get` | V3 authenticate + status query |
+| `--get` | V3 authenticate (each token/key pair in turn) + status query |
 | `--token-hex` / `--key-hex` | Use known keys instead of fetching from cloud |
 | `--preset-keys` | Try built-in midealan default keys (no cloud) |
 | `--region R` | `us` / `eu` / … (optional; omit to auto-probe) |

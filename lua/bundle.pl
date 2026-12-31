@@ -120,8 +120,8 @@ PERL
     );
 
     $src = assert_sub( $src, 1,
-        qr/next if \$k =~ \/\^\(ip\|lua\|get\|set\|debug\|help\)\$\/;/,
-        q{next if $k =~ /^(ip|get|set|debug|help)$/;}
+        qr/next if \$k =~ \/\^\(ip\|lua\|get\|set\|debug\|help\|token\|key\|device-id\)\$\/;/,
+        q{next if $k =~ /^(ip|get|set|debug|help|token|key|device-id)$/;}
     );
 
     return $src;

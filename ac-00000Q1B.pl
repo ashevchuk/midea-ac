@@ -3399,6 +3399,9 @@ use List::Util   ();
 use Socket       ();
 use IO::Socket   ();
 use IO::Handle   ();
+use IO::Select   ();
+use Digest::SHA  ();
+use Time::HiRes  ();
 # PureLua::* is bundled directly above — no external lookup needed.
 
 use constant {
@@ -3431,7 +3434,25 @@ use constant {
     ],
 };
 
+# LAN V3 (0x8370) session framing around the same 5A5A packets.
+use constant {
+    V3_HANDSHAKE_REQUEST  => 0x0,
+    V3_ENCRYPTED_RESPONSE => 0x3,
+    V3_ENCRYPTED_REQUEST  => 0x6,
+    V3_TOKEN_LEN          => 64,
+    V3_KEY_LEN            => 32,
+    # A command sent immediately after the session key is derived can be
+    # ignored by the module.
+    V3_POST_HANDSHAKE_DELAY => 0.25,
+};
+
 our $DEBUG = 0;
+
+# Set to { token, key, appliance_id } (token/key binary) to talk LAN V3
+# instead of plain V2; every request then goes through one authenticated
+# session, re-established after any failure.
+our $V3;
+my $v3_session;
 
 sub dbg {
     return unless $DEBUG;
@@ -3447,7 +3468,7 @@ sub ahex {
       : unpack( 'H*', $item );
 }
 
-# --- Pure Perl AES-128-ECB (verbatim from ac.pl) ---
+# --- Pure Perl AES (128- and 256-bit keys), ECB and CBC ---
 {
     package PureAES;
     use strict;
@@ -3504,20 +3525,31 @@ sub ahex {
         return $r;
     }
 
+    sub _sub_word {
+        my ($t) = @_;
+        return ( $S[($t>>24)&0xff] << 24 ) | ( $S[($t>>16)&0xff] << 16 )
+             | ( $S[($t>> 8)&0xff] <<  8 ) |   $S[ $t      &0xff];
+    }
+
+    # FIPS-197 key expansion for a 16- or 32-byte key: Nk key words,
+    # Nk + 6 rounds, 4 * (rounds + 1) schedule words.
     sub _key_expand {
-        my @k = unpack( 'C*', $_[0] );
+        my @k  = unpack( 'C*', $_[0] );
+        my $nk = @k / 4;
+        die "AES key must be 16 or 32 bytes\n" unless $nk == 4 || $nk == 8;
         my @w;
         $w[$_] = ( $k[$_*4] << 24 ) | ( $k[$_*4+1] << 16 ) | ( $k[$_*4+2] << 8 ) | $k[$_*4+3]
-            for 0 .. 3;
-        for my $i ( 4 .. 43 ) {
+            for 0 .. $nk - 1;
+        for my $i ( $nk .. 4 * ( $nk + 7 ) - 1 ) {
             my $t = $w[$i-1];
-            if ( $i % 4 == 0 ) {
-                $t = ( ( $t << 8 ) | ( $t >> 24 ) ) & 0xffffffff;
-                $t = ( $S[($t>>24)&0xff] << 24 ) | ( $S[($t>>16)&0xff] << 16 )
-                   | ( $S[($t>> 8)&0xff] <<  8 ) |   $S[ $t      &0xff];
-                $t ^= $RCON[$i/4-1] << 24;
+            if ( $i % $nk == 0 ) {
+                $t = _sub_word( ( ( $t << 8 ) | ( $t >> 24 ) ) & 0xffffffff );
+                $t ^= $RCON[$i/$nk-1] << 24;
             }
-            $w[$i] = ( $w[$i-4] ^ $t ) & 0xffffffff;
+            elsif ( $nk > 6 && $i % $nk == 4 ) {
+                $t = _sub_word($t);
+            }
+            $w[$i] = ( $w[$i-$nk] ^ $t ) & 0xffffffff;
         }
         return \@w;
     }
@@ -3535,9 +3567,10 @@ sub ahex {
 
     sub _enc_block {
         my ( $in, $w ) = @_;
+        my $rounds = @$w / 4 - 1;
         my @s = @$in;
         _add_rk( \@s, $w, 0 );
-        for my $rnd ( 1 .. 9 ) {
+        for my $rnd ( 1 .. $rounds - 1 ) {
             $s[$_] = $S[$s[$_]] for 0 .. 15;
             @s[1,5,9,13]  = @s[5,9,13,1];
             @s[2,6,10,14] = @s[10,14,2,6];
@@ -3555,15 +3588,16 @@ sub ahex {
         @s[1,5,9,13]  = @s[5,9,13,1];
         @s[2,6,10,14] = @s[10,14,2,6];
         @s[3,7,11,15] = @s[15,3,7,11];
-        _add_rk( \@s, $w, 10 );
+        _add_rk( \@s, $w, $rounds );
         return \@s;
     }
 
     sub _dec_block {
         my ( $in, $w ) = @_;
+        my $rounds = @$w / 4 - 1;
         my @s = @$in;
-        _add_rk( \@s, $w, 10 );
-        for my $rnd ( reverse 1 .. 9 ) {
+        _add_rk( \@s, $w, $rounds );
+        for my $rnd ( reverse 1 .. $rounds - 1 ) {
             @s[1,5,9,13]  = @s[13,1,5,9];
             @s[2,6,10,14] = @s[10,14,2,6];
             @s[3,7,11,15] = @s[7,11,15,3];
@@ -3600,6 +3634,35 @@ sub ahex {
         my $w = _key_expand($key);
         my $out = '';
         $out .= pack( 'C*', @{ _dec_block( [@b[$_*16 .. $_*16+15]], $w ) } ) for 0 .. $#b / 16;
+        return $out;
+    }
+
+    # CBC with an all-zero IV and no padding: the data must already be a
+    # whole number of blocks.
+    sub encrypt_cbc {
+        my ( $data, $key ) = @_;
+        die "CBC data is not block-aligned\n" if length($data) % 16;
+        my $w    = _key_expand($key);
+        my $prev = "\0" x 16;
+        my $out  = '';
+        for ( my $i = 0; $i < length $data; $i += 16 ) {
+            $prev = pack( 'C*', @{ _enc_block( [ unpack( 'C*', substr( $data, $i, 16 ) ^ $prev ) ], $w ) } );
+            $out .= $prev;
+        }
+        return $out;
+    }
+
+    sub decrypt_cbc {
+        my ( $data, $key ) = @_;
+        die "CBC data is not block-aligned\n" if length($data) % 16;
+        my $w    = _key_expand($key);
+        my $prev = "\0" x 16;
+        my $out  = '';
+        for ( my $i = 0; $i < length $data; $i += 16 ) {
+            my $block = substr( $data, $i, 16 );
+            $out .= pack( 'C*', @{ _dec_block( [ unpack 'C*', $block ], $w ) } ) ^ $prev;
+            $prev = $block;
+        }
         return $out;
     }
 
@@ -3674,9 +3737,25 @@ sub wrap_packet {
 
     push @{$packet}, @{ encrypt($command) };
     $packet->[0x04] = scalar(@$packet) + BLOCK_LEN;
+    if ($V3) {
+        @{$packet}[ 12 .. 19 ] = unpack( 'C8', packet_time() );
+        @{$packet}[ 20 .. 27 ] = unpack( 'C8', pack( 'Q<', $V3->{appliance_id} ) );
+    }
     push @{$packet}, @{ inflate md5( deflate($packet) . KEY_SIGN ) };
 
     return $packet;
+}
+
+# UTC time as a V3 5A5A header carries it in bytes 12..19, one decimal
+# field per byte from the least significant: hundredths of a second,
+# seconds, minutes, hours, day, month, year % 100, year / 100.
+sub packet_time {
+    my ($now) = @_;
+    $now //= Time::HiRes::time();
+    my @t = gmtime int $now;
+    my $year = $t[5] + 1900;
+    my $hundredths = int( ( $now - int $now ) * 100 );
+    return pack( 'C8', $hundredths, @t[ 0 .. 3 ], $t[4] + 1, $year % 100, int( $year / 100 ) );
 }
 
 sub packet {
@@ -3687,6 +3766,7 @@ sub packet {
 
 sub net_request {
     my ( $device_ip, $data, $recv_len ) = @_;
+    return v3_net_request( $device_ip, $data ) if $V3;
     $recv_len //= RESPONSE_LEN;
 
     dbg( '>> TX', $data );
@@ -3726,6 +3806,160 @@ sub net_request {
     my $enc_end = $len >= 17 ? $len - 17 : 0x27;
     $enc_end = 0x27 if $enc_end < 0x28;
     return [ @{$raw}[ 0x28 .. $enc_end ] ];
+}
+
+# --- LAN V3: 0x8370 frames carrying the 5A5A packets ---
+#
+# Frame: 0x83 0x70, payload size (big-endian), 0x20, padding << 4 | type,
+# then a 2-byte big-endian counter and the payload. Encrypted frames pad
+# counter + payload to whole AES blocks with random bytes, encrypt them
+# with AES-256-CBC under the session key and append SHA-256 over the
+# header and the plaintext; the size field counts padding and signature.
+
+sub encode_8370 {
+    my ( $data, $type, $session ) = @_;
+    my $padding = 0;
+    my $size    = length $data;
+    if ( $type == V3_ENCRYPTED_REQUEST ) {
+        $padding = ( 16 - ( $size + 2 ) % 16 ) % 16;
+        $data .= join EMPTY_STR, map { chr int rand 256 } 1 .. $padding;
+        $size += $padding + 32;
+    }
+    my $header = pack( 'CCnCC', 0x83, 0x70, $size, 0x20, ( $padding << 4 ) | $type );
+    my $body   = pack( 'n', $session->{count} ) . $data;
+    $session->{count} = ( $session->{count} + 1 ) & 0xffff;
+    return $header . $body unless $type == V3_ENCRYPTED_REQUEST;
+    return $header . PureAES::encrypt_cbc( $body, $session->{tcp_key} ) . Digest::SHA::sha256( $header . $body );
+}
+
+# Returns the payload of one frame (counter stripped), decrypting and
+# verifying encrypted ones.
+sub decode_8370 {
+    my ( $frame, $tcp_key ) = @_;
+    my ( $magic, $size, $b4, $b5 ) = unpack( 'nnCC', $frame );
+    die "not an 8370 frame\n" unless $magic == 0x8370;
+    die "8370 frame length mismatch\n" unless length($frame) == $size + 8;
+    my $type = $b5 & 0x0f;
+    my $body = substr( $frame, 6 );
+    if ( $type == V3_ENCRYPTED_RESPONSE || $type == V3_ENCRYPTED_REQUEST ) {
+        die "encrypted 8370 frame before the handshake\n" unless $tcp_key;
+        my $sign = substr( $body, -32, 32, EMPTY_STR );
+        $body = PureAES::decrypt_cbc( $body, $tcp_key );
+        die "8370 signature mismatch\n" unless Digest::SHA::sha256( substr( $frame, 0, 6 ) . $body ) eq $sign;
+        substr( $body, -( $b5 >> 4 ) ) = EMPTY_STR if $b5 >> 4;
+    }
+    return substr( $body, 2 );
+}
+
+sub read_8370_frame {
+    my ($sock) = @_;
+    my $buf = EMPTY_STR;
+    local $SIG{ALRM} = sub { die "timeout\n" };
+    alarm TIMEOUT;
+    my $ok = eval {
+        while ( length($buf) < 8 || length($buf) < unpack( 'n', substr( $buf, 2, 2 ) ) + 8 ) {
+            my $want = length($buf) < 8 ? 8 - length($buf) : unpack( 'n', substr( $buf, 2, 2 ) ) + 8 - length($buf);
+            my $n = sysread( $sock, my $chunk, $want );
+            die "connection closed\n" unless $n;
+            $buf .= $chunk;
+        }
+        1;
+    };
+    alarm 0;
+    die $@ unless $ok;
+    return $buf;
+}
+
+sub v3_drop_session {
+    $v3_session->{sock}->close if $v3_session;
+    undef $v3_session;
+}
+
+# Connects and authenticates: the token goes out in a handshake frame,
+# the module answers with 32 bytes encrypted under the device key plus
+# their SHA-256, and the session key is those bytes XOR the device key.
+sub v3_open_session {
+    my ($device_ip) = @_;
+    return v3_authenticate( v3_connect($device_ip) );
+}
+
+sub v3_connect {
+    my ($device_ip) = @_;
+    my $sock = IO::Socket->new(
+        Domain   => IO::Socket::AF_INET,
+        Type     => IO::Socket::SOCK_STREAM,
+        Proto    => 'tcp',
+        Timeout  => TIMEOUT,
+        PeerPort => PORT,
+        PeerHost => $device_ip,
+    ) or die "Socket error: $@";
+    return $sock;
+}
+
+sub v3_authenticate {
+    my ($sock) = @_;
+    my $session = { sock => $sock, count => 0 };
+    my $hello = encode_8370( $V3->{token}, V3_HANDSHAKE_REQUEST, $session );
+    dbg( '>> V3 auth', [ unpack 'C*', substr( $hello, 0, 8 ) ] );
+    syswrite( $sock, $hello ) == length $hello or die "Send error\n";
+    my $answer = decode_8370( read_8370_frame($sock) );
+    die "V3 handshake rejected by the device (wrong token/key pair?)\n" if $answer eq 'ERROR';
+    die "V3 handshake answer is " . length($answer) . " bytes, expected 64\n" unless length($answer) == 64;
+    my $plain = PureAES::decrypt_cbc( substr( $answer, 0, 32 ), $V3->{key} );
+    die "V3 handshake signature mismatch\n" unless Digest::SHA::sha256($plain) eq substr( $answer, 32 );
+    $session->{tcp_key} = $plain ^ $V3->{key};
+    $session->{count}   = 0;
+    Time::HiRes::sleep(V3_POST_HANDSHAKE_DELAY);
+    return $session;
+}
+
+# 5A5A message types (bytes 2..3) that carry no reply to a command: the
+# module's heartbeat echo and its padding frames.
+my %NON_REPLY_5A5A_TYPE = map { $_ => 1 } ( "\x01\x10", "\x01\x00" );
+
+# Same contract as the V2 path of net_request: returns the encrypted
+# body of the 5A5A reply (bytes 0x28 up to the MD5 trailer).
+sub v3_net_request {
+    my ( $device_ip, $data ) = @_;
+    local $SIG{PIPE} = 'IGNORE';
+    my $reply = eval {
+        $v3_session //= v3_open_session($device_ip);
+        my $sock = $v3_session->{sock};
+
+        # Frames the module pushed while the session sat idle are stale.
+        my $sel = IO::Select->new($sock);
+        while ( $sel->can_read(0) ) {
+            my $stale = eval { decode_8370( read_8370_frame($sock), $v3_session->{tcp_key} ) };
+            die "connection closed\n" unless defined $stale;
+            dbg( '<< V3 stale', [ unpack 'C*', $stale ] );
+        }
+
+        dbg( '>> TX', $data );
+        my $frame = encode_8370( deflate($data), V3_ENCRYPTED_REQUEST, $v3_session );
+        syswrite( $sock, $frame ) == length $frame or die "Send error\n";
+        my $payload;
+        until ( defined $payload ) {
+            $payload = decode_8370( read_8370_frame($sock), $v3_session->{tcp_key} );
+            die "device rejected the V3 session\n" if $payload eq 'ERROR';
+            if ( length($payload) < 56 || $NON_REPLY_5A5A_TYPE{ substr( $payload, 2, 2 ) } ) {
+                dbg( '<< V3 skip', [ unpack 'C*', $payload ] );
+                undef $payload;
+            }
+        }
+        $payload;
+    };
+    unless ( defined $reply ) {
+        my $err = $@ || "no reply\n";
+        v3_drop_session();
+        die $err;
+    }
+    my $raw = inflate $reply;
+    dbg( '<< RX', $raw );
+    die "not a 5A5A reply\n" unless $raw->[0] == 0x5a && $raw->[1] == 0x5a;
+    die "5A5A reply length mismatch\n" unless ( $raw->[4] | ( $raw->[5] << 8 ) ) == @$raw;
+    die "5A5A reply checksum mismatch\n"
+      unless md5( substr( $reply, 0, -16 ) . KEY_SIGN ) eq substr( $reply, -16 );
+    return [ @{$raw}[ 0x28 .. $#$raw - 16 ] ];
 }
 
 sub send_request {
@@ -4074,6 +4308,7 @@ unless (caller) {
     Getopt::Long::GetOptions(
         \%opt,
         'ip=s', 'get', 'set', 'debug', 'help',
+        'token=s', 'key=s', 'device-id=s',
         'power=s', 'mode=s', 'temperature=f', 'wind_speed=s',
         map { "$_=s" } qw[
           wind_swing_lr wind_swing_ud strong_wind comfort_sleep purifier eco dry
@@ -4092,6 +4327,12 @@ unless (caller) {
 Usage:
   ac-ng.pl --ip <addr> --get
   ac-ng.pl --ip <addr> --set --power on --mode cool --temperature 24
+
+LAN V3 modules (the ones that need a cloud token) take three more flags,
+with --get or --set as above:
+  --token <hex> --key <hex> --device-id <id>
+ac-cloud.pl --token --device-id <id> prints the token/key pairs the cloud
+issues for an appliance; ac-cloud.pl --get finds the one the module accepts.
 
 --get with no other flags decodes every field the device reports.
 
@@ -4115,6 +4356,21 @@ USAGE
 
     $DEBUG = 1 if $opt{debug};
 
+    if ( defined $opt{token} || defined $opt{key} ) {
+        die "--token, --key and --device-id are all needed for LAN V3\n"
+          unless defined $opt{token} && defined $opt{key} && defined $opt{'device-id'};
+        die "--token must be " . V3_TOKEN_LEN . " bytes of hex\n"
+          unless $opt{token} =~ /\A[0-9a-fA-F]+\z/ && length $opt{token} == 2 * V3_TOKEN_LEN;
+        die "--key must be " . V3_KEY_LEN . " bytes of hex\n"
+          unless $opt{key} =~ /\A[0-9a-fA-F]+\z/ && length $opt{key} == 2 * V3_KEY_LEN;
+        die "--device-id must be a decimal appliance id\n"        unless $opt{'device-id'} =~ /\A[0-9]+\z/;
+        $V3 = {
+            token        => pack( 'H*', $opt{token} ),
+            key          => pack( 'H*', $opt{key} ),
+            appliance_id => $opt{'device-id'},
+        };
+    }
+
         my $device_src = do {
         binmode(DATA);
         local $/;
@@ -4128,7 +4384,7 @@ USAGE
     elsif ( $opt{set} ) {
         my %want;
         for my $k ( keys %opt ) {
-            next if $k =~ /^(ip|get|set|debug|help)$/;
+            next if $k =~ /^(ip|get|set|debug|help|token|key|device-id)$/;
             $want{$k} = $opt{$k} if defined $opt{$k};
         }
         die "nothing to set (no property flags given)\n" unless %want;
