@@ -184,9 +184,20 @@ executable (common after a ZIP download or copying files). Either run
 
 **`--get` says `timeout` or `no response`, but the IP is right.** Newer
 Wi‑Fi modules use LAN V3, which only accepts connections with keys issued by
-Midea's cloud. Neither `ac.pl` nor `ac-ng.pl` support that. Experimental,
-unconfirmed work on LAN V3 lives in the `lan-v3-wip` branch; if you have such
-a unit and can test it, contributions are welcome.
+Midea's cloud. Neither `ac.pl` nor `ac-ng.pl` in this branch support that.
+LAN V3 support lives in the
+[`lan-v3-wip`](https://github.com/ashevchuk/midea-ac/tree/lan-v3-wip#cloud--lan-v3-ac-cloudpl--experimental)
+branch: `ac-cloud.pl` fetches the cloud-issued token/key pair the module
+accepts, and `ac-ng.pl` and the bundled scripts take it as
+`--token`/`--key`/`--device-id` for the usual `--get` and `--set`. It is
+tested against a simulated module only, not a real V3 unit yet. To try it:
+
+```sh
+git fetch origin lan-v3-wip && git checkout lan-v3-wip
+```
+
+If you have such a unit, a report of what works or fails (with `--debug`)
+is very welcome.
 
 **I want to see what is going on.** Add `--debug`: raw protocol packets (hex)
 and decoded field values are printed to stderr.
