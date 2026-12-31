@@ -65,8 +65,8 @@ is( unpack( 'H*', packet_time(1798761599.25) ), '193b3b171f0c1a14',
 my $device_script = "$Bin/../lua/T_0000_AC_00000Q1B_2024013001.lua";
 
 SKIP: {
-    skip 'openssl not available', 13 unless have_openssl();
-    skip "device script not present: $device_script", 13 unless -f $device_script;
+    skip 'openssl not available', 15 unless have_openssl();
+    skip "device script not present: $device_script", 15 unless -f $device_script;
 
     my $device_src = do { open my $fh, '<', $device_script or die $!; local $/; <$fh> };
 
@@ -146,6 +146,13 @@ SKIP: {
 
     ( undef, $err ) = $run->( { corrupt_md5 => 1 }, sub { get_status('127.0.0.1') } );
     like( $err, qr/checksum mismatch/, 'V3: a reply with a bad 5A5A checksum is refused' );
+
+    for my $case ( [ silent => 'timeout' ], [ v2 => 'not an 8370 frame' ] ) {
+        my ( $mode, $why ) = @$case;
+        ( undef, $err ) = $run->( { $mode => 1 }, sub { v3_authenticate( main::v3_connect('127.0.0.1') ) } );
+        like( $err, qr/no V3 handshake answer from the module \($why\)\. If ac\.pl --get works with this unit, it is a LAN V2 module/,
+            "V3: a module that does not speak V3 ($mode) gets a hint instead of a bare error" );
+    }
 }
 
 done_testing;

@@ -546,9 +546,10 @@ sub v3_handshake {
         alarm TIMEOUT;
         while ( length($buf) < 8 ) {
             my $n = $sock->sysread( my $chunk, 256 );
-            die "no hs response\n" unless $n;
+            die "connection closed\n" unless $n;
             $buf .= $chunk;
         }
+        die "not an 8370 frame\n" unless substr( $buf, 0, 2 ) eq "\x83\x70";
         my $size = unpack( 'n', substr( $buf, 2, 2 ) ) + 8;
         while ( length($buf) < $size ) {
             my $n = $sock->sysread( my $chunk, 256 );
@@ -558,7 +559,11 @@ sub v3_handshake {
         alarm 0;
     };
     alarm 0;
-    die "handshake: $@\n" if $@;
+    if ($@) {
+        chomp( my $why = $@ );
+        die "no V3 handshake answer from the module ($why). If ac.pl --get works with this unit, "
+          . "it is a LAN V2 module: use ac.pl or ac-ng.pl without V3 keys.\n";
+    }
     dbg( 'V3 HS RX', unpack( 'H*', $buf ) );
 
     # Response payload is 64 bytes after the 6-byte 8370 header AND the

@@ -104,7 +104,7 @@ is( unpack( 'H*', packet_time(1798761599.25) ), '193b3b171f0c1a14',
 # --- the whole V3 exchange against a simulated module ---
 
 SKIP: {
-    skip 'openssl not available', 8 unless have_openssl();
+    skip 'openssl not available', 9 unless have_openssl();
 
     my $REPLY_AA = pack( 'H*', 'aa23ac00000000000203c00044667f7f00000000004fff080007000000000000000086e1' );
     my $device_key = pack( 'C*', map { int rand 256 } 1 .. 32 );
@@ -138,6 +138,16 @@ SKIP: {
     is( unpack( 'H*', $frame // '' ), unpack( 'H*', $REPLY_AA ),
         'v3_get_status: skips the heartbeat echo and returns the decrypted reply frame' );
     like( $bad_err, qr/handshake ERROR/, 'v3_get_status: reports the rejection when no candidate is accepted' );
+
+    open my $no_report, '>', '/dev/null' or die $!;
+    my @v2_kids;
+    my $v2_sock = serve_pair( key => $device_key, token => $good, v2 => 1, report => $no_report, kids => \@v2_kids );
+    my $v2_ok   = eval { v3_handshake( $v2_sock, unpack( 'H*', $good ), unpack( 'H*', $device_key ) ); 1 };
+    my $v2_err  = $@;
+    waitpid $_, 0 for @v2_kids;
+    like( $v2_ok ? 'handshake succeeded' : $v2_err,
+        qr/no V3 handshake answer from the module \(not an 8370 frame\)\. If ac\.pl --get works with this unit, it is a LAN V2 module/,
+        'v3_handshake: a module that answers with V2 packets gets a hint instead of a bare error' );
 
     my $tampered = model_5a5a( "\x01\x11", $REPLY_AA );
     substr( $tampered, 50, 1 ) ^= "\x01";

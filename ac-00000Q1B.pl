@@ -3862,6 +3862,7 @@ sub read_8370_frame {
             my $n = sysread( $sock, my $chunk, $want );
             die "connection closed\n" unless $n;
             $buf .= $chunk;
+            die "not an 8370 frame\n" if length($buf) >= 2 && substr( $buf, 0, 2 ) ne "\x83\x70";
         }
         1;
     };
@@ -3902,7 +3903,12 @@ sub v3_authenticate {
     my $hello = encode_8370( $V3->{token}, V3_HANDSHAKE_REQUEST, $session );
     dbg( '>> V3 auth', [ unpack 'C*', substr( $hello, 0, 8 ) ] );
     syswrite( $sock, $hello ) == length $hello or die "Send error\n";
-    my $answer = decode_8370( read_8370_frame($sock) );
+    my $answer = eval { decode_8370( read_8370_frame($sock) ) };
+    unless ( defined $answer ) {
+        chomp( my $why = $@ );
+        die "no V3 handshake answer from the module ($why). If ac.pl --get works with this unit, "
+          . "it is a LAN V2 module: drop --token, --key and --device-id.\n";
+    }
     die "V3 handshake rejected by the device (wrong token/key pair?)\n" if $answer eq 'ERROR';
     die "V3 handshake answer is " . length($answer) . " bytes, expected 64\n" unless length($answer) == 64;
     my $plain = PureAES::decrypt_cbc( substr( $answer, 0, 32 ), $V3->{key} );

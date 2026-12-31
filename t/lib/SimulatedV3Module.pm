@@ -76,11 +76,21 @@ sub model_5a5a {
 # Serves one connection on $sock. %opt: key, token (binary), reply (sub
 # taking the AA query, returning the AA reply), push_after (send an
 # unsolicited status frame after each reply), close_after (requests per
-# connection), corrupt_md5 (spoil the 5A5A checksum of replies). One line per event goes to $opt{report}.
+# connection), corrupt_md5 (spoil the 5A5A checksum of replies), silent
+# (never answer the handshake) and v2 (answer it with a 5A5A packet, as a
+# module without V3 would answer anything). One line per event goes to $opt{report}.
 sub serve {
     my ( $sock, %opt ) = @_;
     my $report = $opt{report};
     my $hs = _read_frame($sock) // return;
+    if ( $opt{silent} ) {
+        1 while sysread( $sock, my $ignored, 4096 );
+        return;
+    }
+    if ( $opt{v2} ) {
+        syswrite $sock, model_5a5a( "\x01\x11", "\xaa" x 30 );
+        return;
+    }
     if ( substr( $hs, 8 ) ne $opt{token} ) {
         syswrite $sock, _frame( 1, 0, 'ERROR' );
         print {$report} "rejected\n";
