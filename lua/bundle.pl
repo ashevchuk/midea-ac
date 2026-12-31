@@ -12,8 +12,10 @@ use warnings;
 
 use FindBin ();
 
-my ( $device_lua, $out_path ) = @ARGV;
-die "usage: bundle.pl <device.lua> <output.pl>\n" unless $device_lua && $out_path;
+my ( $device_lua, $out_path, $device_sn ) = @ARGV;
+die "usage: bundle.pl <device.lua> <output.pl> [appliance serial]\n" unless $device_lua && $out_path;
+die "appliance serial must be at least 17 letters and digits\n"
+  if defined $device_sn && $device_sn !~ /\A[0-9A-Za-z]{17,}\z/;
 
 my $lua_dir    = $FindBin::Bin;              # lua/
 my $ac_ng_path = "$lua_dir/../ac-ng.pl";
@@ -36,6 +38,8 @@ for my $mod (@pure_lua_modules) {
 
 my $ac_ng_src = slurp($ac_ng_path);
 $ac_ng_src = rewrite_ac_ng($ac_ng_src);
+$ac_ng_src = assert_sub( $ac_ng_src, 1, qr/our \$DEVICE_SN = PLACEHOLDER_SN;/, "our \$DEVICE_SN = '$device_sn';" )
+  if defined $device_sn;
 $bundle .= $ac_ng_src;
 
 my $device_src = slurp($device_lua);
@@ -87,8 +91,8 @@ sub rewrite_ac_ng {
     );
 
     $src = assert_sub( $src, 1,
-        qr/use constant CORE_OPTIONS => \( 'ip=s', 'lua=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' \);/,
-        q{use constant CORE_OPTIONS => ( 'ip=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' );}
+        qr/use constant CORE_OPTIONS => \( 'ip=s', 'lua=s', 'sn=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' \);/,
+        q{use constant CORE_OPTIONS => ( 'ip=s', 'sn=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' );}
     );
 
     $src = assert_sub(

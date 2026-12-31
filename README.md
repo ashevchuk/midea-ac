@@ -238,6 +238,12 @@ This logs in, downloads each appliance's protocol script, and writes a
 self-contained `ac-<script-name>.pl` into `./bundled/` for each. It needs no
 other files: copy it anywhere with Perl (a router, a NAS, …).
 
+Each bundle also carries that appliance's serial number. Protocol scripts
+read the model code from it and encode or decode some fields differently
+for particular models, so a bundle built for one unit is meant for that
+unit. The serial appears to include the Wi‑Fi module's MAC address: keep
+the bundle to yourself rather than publishing it.
+
 ### Use it
 
 Same `--get` / `--set` shape as `ac.pl`, but flag names come from the device
@@ -287,15 +293,17 @@ appliance on the account if `--device-id` is omitted:
    `ac-check.pl --user you@example.com --pass '...' --device-id <ID> --lua`
    or `export MIDEA_EMAIL=... MIDEA_PASSWORD=...` first and drop
    `--user`/`--pass`.
-2. `lua/bundle.pl <that .lua file> <output.pl>` packs the engine, `ac-ng.pl`,
-   and that script into one standalone file (no credentials needed, it only
-   touches local files).
+2. `lua/bundle.pl <that .lua file> <output.pl> [serial]` packs the engine,
+   `ac-ng.pl`, and that script into one standalone file (no credentials
+   needed, it only touches local files). The optional serial is the one
+   `ac-check.pl --list` shows; without it the bundle uses a placeholder,
+   and `--sn <serial>` can supply it at run time.
 
 `ac-ng.pl` can also run straight off the downloaded `.lua` file without
 bundling, e.g. while developing:
 
 ```sh
-ac-ng.pl --ip 192.168.1.2 --lua T_..._2024013001.lua --get
+ac-ng.pl --ip 192.168.1.2 --lua T_..._2024013001.lua --sn <SERIAL> --get
 ```
 
 ## Advanced

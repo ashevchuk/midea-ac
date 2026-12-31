@@ -38,7 +38,7 @@ use constant {
     EMPTY_STR    => '',
 };
 
-use constant CORE_OPTIONS => ( 'ip=s', 'lua=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' );
+use constant CORE_OPTIONS => ( 'ip=s', 'lua=s', 'sn=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' );
 
 use constant { KEY_SIGN => 'xhdiwjnchekd4d512chdjx5d8e4c394D2D7S' };
 use constant { KEY => '6a92ef406bad2f0359baad994171ea6d' }; # md5(KEY_SIGN)
@@ -698,11 +698,14 @@ sub json_decode {
 
 # --- Device .lua script engine: runs the real jsonToData/dataToJson ---
 
-# Fixed sentinel identity for every call — not a real per-unit serial,
-# just the same value this project's generator (harness.lua) and its
-# luajit cross-check tests already use, confirmed not to change the frame
-# bytes beyond this. Revisit if a future model's script branches on it.
-use constant { DEVICE_INFO_LUA => '{ deviceSubType = 2, deviceSN = "00000000000000Q1B0" }' };
+# Device scripts take the model code (SN8) from characters 13-17 of the
+# appliance serial, and many decode or encode some fields differently for
+# specific codes. The placeholder yields "00Q1B", which no such branch
+# matches; --sn, or a bundle built with the real serial, replaces it.
+use constant PLACEHOLDER_SN => '00000000000000Q1B0';
+our $DEVICE_SN = PLACEHOLDER_SN;
+
+sub DEVICE_INFO_LUA { qq[{ deviceSubType = 2, deviceSN = "$DEVICE_SN" }] }
 
 # Bootstrap baseline this model's jsonToModel needs populated on every
 # control call to avoid a nil-arithmetic crash (see harness.lua's own
@@ -1129,6 +1132,10 @@ your device (as downloaded by ac-check.pl --lua). This tool runs its real
 jsonToData/dataToJson through a pure-Perl Lua interpreter instead of
 guessing byte offsets.
 
+--sn <serial> hands the appliance serial (ac-check.pl --list shows it) to
+the script, which picks some field encodings by the model code in it.
+Bundles built by download_and_bundle.pl already carry it.
+
 LAN V3 modules (the ones that need a cloud token) take three more flags,
 with --get or --set as above:
   --token <hex> --key <hex> --device-id <id>
@@ -1153,6 +1160,11 @@ unless (caller) {
     Getopt::Long::Parser->new( config => ['pass_through'] )->getoptions( \%opt, CORE_OPTIONS )
       or die "bad options\n";
     $DEBUG = 1 if $opt{debug};
+    if ( defined $opt{sn} ) {
+        die "--sn must be the appliance serial: at least 17 letters and digits\n"
+          unless $opt{sn} =~ /\A[0-9A-Za-z]{17,}\z/;
+        $DEVICE_SN = $opt{sn};
+    }
 
     if ( defined $opt{token} || defined $opt{key} ) {
         die "--token, --key and --device-id are all needed for LAN V3\n"

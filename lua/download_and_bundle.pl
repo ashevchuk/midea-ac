@@ -64,22 +64,26 @@ File::Path::make_path($out_dir) unless -d $out_dir;
 # listing).
 chdir $lua_dir or die "chdir $lua_dir: $!\n";
 
+# `require`, not a subprocess + text scrape: ac-check.pl's own
+# unless(caller) guard exists precisely so list_appliances() can be
+# called directly and return structured rows, instead of parsing its
+# printed --list table back apart. The rows also carry each appliance's
+# serial, which goes into its bundle.
+require $ac_check;
+
+print "Logging in to find this account's appliances...\n";
+eval { cloud_login( $ENV{MIDEA_EMAIL}, $ENV{MIDEA_PASSWORD}, region => $opt{region} ); 1 }
+  or die "login failed: $@";
+
+my $rows = list_appliances();
+
 if ( $opt{'device-id'} ) {
-    my $path = fetch_and_bundle( $opt{'device-id'} );
+    my ($row) = grep { $_->{id} eq $opt{'device-id'} } @$rows;
+    die "appliance $opt{'device-id'} not found on this account (see ac-check.pl --list)\n" unless $row;
+    my $path = fetch_and_bundle( $row->{id}, $row->{sn} );
     print "Done: $path\n";
 }
 else {
-    # `require`, not a subprocess + text scrape: ac-check.pl's own
-    # unless(caller) guard exists precisely so list_appliances() can be
-    # called directly and return structured rows, instead of parsing its
-    # printed --list table back apart.
-    require $ac_check;
-
-    print "Logging in to find this account's appliances...\n";
-    eval { cloud_login( $ENV{MIDEA_EMAIL}, $ENV{MIDEA_PASSWORD}, region => $opt{region} ); 1 }
-      or die "login failed: $@";
-
-    my $rows = list_appliances();
     my @ac_rows = grep { normalize_device_type( $_->{type} ) eq '0xac' } @$rows;
     die "no 0xAC-type appliances found on this account (", scalar(@$rows), " total appliance(s))\n"
       unless @ac_rows;
@@ -90,7 +94,7 @@ else {
     my @done;
     for my $r (@ac_rows) {
         print "--- appliance $r->{id} ($r->{name}) ---\n";
-        my $path = eval { fetch_and_bundle( $r->{id} ) };
+        my $path = eval { fetch_and_bundle( $r->{id}, $r->{sn} ) };
         if ($@) {
             warn "appliance $r->{id} failed, skipping: $@";
             next;
@@ -105,10 +109,10 @@ else {
 
 # Downloads one appliance's protocol script (via a fresh ac-check.pl
 # subprocess — its own login, kept separate from the in-process
-# cloud_login() above used only for discovery) and bundles it. Returns
-# the bundled script's path.
+# cloud_login() above used only for discovery) and bundles it with the
+# appliance's serial. Returns the bundled script's path.
 sub fetch_and_bundle {
-    my ($device_id) = @_;
+    my ( $device_id, $device_sn ) = @_;
 
     my @cmd = ( $^X, $ac_check, '--device-id', $device_id, '--lua' );
     push @cmd, '--region', $opt{region} if $opt{region};
@@ -141,7 +145,9 @@ sub fetch_and_bundle {
     my $out_path = "$out_dir/ac-$base.pl";
 
     print "Bundling $device_lua -> $out_path...\n";
-    system( $^X, $bundler, $device_lua_path, $out_path ) == 0
+    my @serial = length($device_sn // '') ? ($device_sn) : ();
+    warn "no serial for appliance $device_id; the bundle uses a placeholder (see --sn in its --help)\n" unless @serial;
+    system( $^X, $bundler, $device_lua_path, $out_path, @serial ) == 0
       or die "bundle.pl failed for appliance $device_id\n";
 
     return $out_path;
