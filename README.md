@@ -285,8 +285,9 @@ Typical ones:
 
 A flag the script does not read is refused. `--get` with no flags decodes
 every field the device reports, including extended properties
-(`security`, `self_clean`, `voice_control`, …) that `ac.pl --caps` can't
-see.
+(`self_clean`, `prevent_straight_wind`, …) that `ac.pl --caps` can't see.
+Extended properties the unit does not have are left out rather than shown
+with a value: the unit answers them with an empty entry.
 
 ### Doing it by hand
 

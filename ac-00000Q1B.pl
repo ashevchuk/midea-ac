@@ -3886,49 +3886,52 @@ sub lua_run {
     return $eval->str_value($result);
 }
 
-# Extended ("B0/B1") properties this model's own query builder knows how
-# to ask for by name, and binToModel knows how to decode the TLV answer
-# back into — both confirmed by grepping the device script itself
-# (`queryType == "..."` in jsonToData's query branch; the matching
-# `messageBytes[cursor+0] == <tag>` in binToModel's B1 decode), not
-# guessed. `little_angel` and `gentle_wind_sense` are genuinely
-# write-only on this model — no query tag exists for either — so they're
-# left out rather than silently queried for nothing.
+# Extended ("B1") properties this model's own query builder knows how
+# to ask for by name and binToModel knows how to decode: `queryType ==
+# "..."` in jsonToData's query branch, the matching tag in binToModel's
+# B1 decode. `little_angel` and `gentle_wind_sense` have no query tag on
+# this model, so they are write-only and left out.
 my @EXTENDED_QUERY_PROPS = qw[
     prevent_super_cool auto_prevent_straight_wind self_clean wind_straight
     wind_avoid yb_wind_avoid intelligent_wind no_wind_sense fa_no_wind_sense
     child_prevent_cold_wind cool_hot_sense security even_wind single_tuyere
     extreme_wind voice_control pre_cool_hot water_pump intelligent_control
-    nobody_energy_save
+    nobody_energy_save prevent_straight_wind
 ];
 
-# binToModel's B0/B1 decode loop walks a shared byte cursor through every
-# tag in one response, advancing it per tag by whatever fixed width the
-# *script* assumes for that specific tag (5 bytes for most, more for a
-# few). If a tag's real on-wire width on this unit doesn't match that
-# assumption, every tag *after* it in the same response reads from the
-# wrong offset — confirmed live: querying 10 properties at once decoded
-# the first few as plausible small numbers, then degraded into garbage
-# (one property came back as the raw tag byte of the *next* one). A tag's
-# own value is only reliably at the position the script expects when
-# nothing before it in the same response could have been misaligned —
-# i.e. when it's the *last* property asked for. So every property here is
-# queried in a 2-item batch, always second, behind a single fixed, known-
-# stable anchor ("self_clean": confirmed by querying it alone to decode
-# to a sane 0, independent of anything else). Costs one round trip per
-# property instead of a handful, but is the only arrangement confirmed
-# not to silently corrupt a neighbor's value.
-use constant EXTENDED_QUERY_ANCHOR => 'self_clean';
+# A B1 reply holds one entry per property asked for: tag (2 bytes),
+# result (1), value length (1), value. A module answers a property it
+# does not have with a zero-length entry, the same answer it gives for a
+# tag that cannot exist, and the result byte is 0 either way. binToModel
+# instead steps over each tag by a width fixed in the script, so one
+# zero-length entry shifts every later entry and turns the next bytes
+# into made-up values. Entries are therefore split here by their length
+# field and only those with a value reach the script, one at a time.
+use constant { B1_FIRST_ENTRY => 2, B1_ENTRY_HEADER_LEN => 4, B1_VALUE_LEN_AT => 3 };
 
-# A query body under ~9 bytes (meaning very few properties were asked
-# for) trips a different, separate bug: binToModel's own early-exit guard
-# is `if (#binData < 8) then return nil end`, but `#` on a table indexed
-# from 0 (as every bodyBytes table here is) ignores index 0 and undercounts
-# by one — confirmed identical on real luajit, not an engine quirk — so a
-# single-property query (whose body is exactly 8 bytes) always measures as
-# 7 and always bails out empty, decoding nothing at all. The anchor pairing
-# above exists partly for this reason too: a 2-property body is long
-# enough to clear this guard.
+# A module ignores a B1 query that asks for more properties than it
+# takes at once; a Q1B unit answered 10 and stayed silent from 11 on.
+use constant B1_MAX_QUERY_PROPS => 10;
+
+# binToModel returns early on a body it measures under 8 bytes and
+# measures one short (`#` skips index 0), so a lone entry is padded.
+use constant B1_MIN_BODY_LEN => 9;
+
+# $body: the reply body from its 0xB1 byte. Returns [ entry bytes, ... ].
+sub b1_entries {
+    my ($body) = @_;
+    my $count = $body->[1] // die "malformed B1 reply: no entry count\n";
+    my ( @entries, $at );
+    for ( $at = B1_FIRST_ENTRY ; @entries < $count ; ) {
+        die "malformed B1 reply: entry " . ( @entries + 1 ) . " of $count is cut off\n"
+          if $at + B1_ENTRY_HEADER_LEN > @$body
+          || $at + B1_ENTRY_HEADER_LEN + $body->[ $at + B1_VALUE_LEN_AT ] > @$body;
+        my $end = $at + B1_ENTRY_HEADER_LEN + $body->[ $at + B1_VALUE_LEN_AT ];
+        push @entries, [ @{$body}[ $at .. $end - 1 ] ];
+        $at = $end;
+    }
+    return \@entries;
+}
 
 # --- Device I/O ---
 
@@ -3942,32 +3945,19 @@ sub get_status {
     );
 }
 
-# Builds and sends a B1 query via the device script's own jsonToData (the
-# same "query" JSON shape it already supports), the same way cmd_set lets
-# it pick 0x40 vs 0xb0 — no hand-rolled tag table here either. The
-# returned frame already carries its own trailing checksum (getTotalMsg
-# again), hence wrap_packet, not packet(). The device acks a B1 query
-# with a B0/B1-typed frame, mirroring the B0 SET ack already confirmed on
-# the wire. Queries one property at a time (paired behind
-# EXTENDED_QUERY_ANCHOR — see the comments above @EXTENDED_QUERY_PROPS for
-# why) and skips any that come back unset: dataToJson's own returned JSON
-# never includes extended fields at all (confirmed live — it decodes a B1
-# response's TLV tags into keyP, then wipes keyP back to nil as its own
-# cleanup before returning, the same self-resetting behavior harness.lua
-# already documented for this function), so this calls its `binToModel`
-# directly instead — also file-scope-local, so reachable from here in the
-# same chunk, and the one piece of dataToJson's preamble that actually
-# populates keyP — then reads keyP immediately after, before anything has
-# a chance to clear it.
+# Asks for the extended properties in B1 queries built by the script's
+# own jsonToData, B1_MAX_QUERY_PROPS at a time, and decodes the entries
+# the module has a value for with its binToModel. dataToJson cannot be
+# used for this: it wipes keyP before returning, so it never reports
+# extended fields.
 sub get_extended_status {
     my ( $ip, $device_src ) = @_;
     my $device_info = DEVICE_INFO_LUA;
-    my %status;
+    my @with_value;
 
-    for my $prop (@EXTENDED_QUERY_PROPS) {
-        next if $prop eq EXTENDED_QUERY_ANCHOR;
-        my $query_type = EXTENDED_QUERY_ANCHOR . ",$prop";
-
+    my @props = @EXTENDED_QUERY_PROPS;
+    while ( my @batch = splice @props, 0, B1_MAX_QUERY_PROPS ) {
+        my $query_type = join ',', @batch;
         my $hex = lua_run(
             $device_src,
             qq{local JSON = require "cjson"\n}
@@ -3975,37 +3965,49 @@ sub get_extended_status {
           . qq{return jsonToData(JSON.encode(env))}
         );
 
+        # The script's frame already ends in its checksum (getTotalMsg),
+        # hence wrap_packet rather than packet().
         my @bytes = unpack( 'C*', pack( 'H*', $hex ) );
-        my $resp = request_with_retry(
+        my $resp  = request_with_retry(
             $ip, wrap_packet( \@bytes ),
             sub { defined $_[0]->[0x0a] && ( $_[0]->[0x0a] == 0xb0 || $_[0]->[0x0a] == 0xb1 ) }
         );
-
-        my $json_text = lua_run(
-            $device_src,
-            qq{local JSON = require "cjson"\n}
-          . qq{local info = string2table("} . ahex($resp) . qq{")\n}
-          . qq{dataType = info[10]\n}
-          . qq{local msgBytes = {}\n}
-          . qq{for i = 1, #info do msgBytes[i - 1] = info[i] end\n}
-          . qq{local msgLength = msgBytes[1]\n}
-          . qq{local bodyLength = msgLength - keyB["BYTE_PROTOCOL_LENGTH"] - 1\n}
-          . qq{local bodyBytes = {}\n}
-          . qq{for i = 0, bodyLength do bodyBytes[i] = msgBytes[i + keyB["BYTE_PROTOCOL_LENGTH"]] end\n}
-          . qq{binToModel(bodyBytes, nil)\n}
-          . qq{return JSON.encode({ val = keyP["$prop"] })}
-        );
-        # A property the device didn't echo back leaves keyP[prop] nil,
-        # so Lua's `{val = nil}` has no "val" key at all — cjson's own
-        # ambiguous-empty-table heuristic then encodes it as "[]", not
-        # "{}", so json_decode hands back an arrayref here, not a
-        # hashref. Check the type rather than assume the shape.
-        my $decoded = json_decode($json_text);
-        $status{$prop} = $decoded->{val}
-          if ref($decoded) eq 'HASH' && defined $decoded->{val};
+        push @with_value, grep { $_->[B1_VALUE_LEN_AT] > 0 } @{ b1_entries( [ @{$resp}[ 0x0a .. $#$resp - 2 ] ] ) };
     }
+    dbg( 'B1/values', [ map { @$_ } @with_value ] );
 
-    return \%status;
+    return decode_b1_entries( $device_src, \@with_value );
+}
+
+sub decode_b1_entries {
+    my ( $device_src, $entries ) = @_;
+    return {} unless @$entries;
+
+    my @bodies;
+    for my $entry (@$entries) {
+        my @body = ( 0xb1, 1, @$entry );
+        push @body, (0) x ( B1_MIN_BODY_LEN - @body ) if @body < B1_MIN_BODY_LEN;
+        push @bodies, '{[0]=' . join( ', ', @body ) . '}';
+    }
+    my $names = join ', ', map { qq{"$_"} } @EXTENDED_QUERY_PROPS;
+
+    my $json_text = lua_run(
+        $device_src,
+        qq{local JSON = require "cjson"\n}
+      . qq{dataType = 0x03\n}
+      . qq{local names = { $names }\n}
+      . qq{local found = {}\n}
+      . 'for _, body in ipairs({ ' . join( ', ', @bodies ) . " }) do\n"
+      . qq{  for _, name in ipairs(names) do keyP[name] = nil end\n}
+      . qq{  binToModel(body, nil)\n}
+      . qq{  for _, name in ipairs(names) do if keyP[name] ~= nil then found[name] = keyP[name] end end\n}
+      . qq{end\n}
+      . qq{return JSON.encode(found)}
+    );
+
+    # cjson encodes an empty table as "[]".
+    my $decoded = json_decode($json_text);
+    return ref($decoded) eq 'HASH' ? $decoded : {};
 }
 
 sub cmd_get {
