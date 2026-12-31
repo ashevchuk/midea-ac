@@ -2,13 +2,252 @@
 use strict;
 use warnings;
 
+package PureLua::Number;
+
+use strict;
+use warnings;
+
+use POSIX ();
+
+# LuaJIT's number semantics in one place: every Lua number is an IEEE
+# double, but Perl silently keeps integer-valued results as exact 64-bit
+# integers (losing double rounding above 2^53 and the sign of zero) and
+# dies on division by zero. Arithmetic, string<->number conversion and
+# the integer conversions LuaJIT's library functions apply all go
+# through here. t/engine_fuzz.t checks them against luajit.
+
+use constant {
+    INF       => 9**9**9,
+    INT32_MIN => -2147483648,
+    INT64_MIN => -9223372036854775808,
+    TWO_63    => 9223372036854775808,
+    TWO_64    => 18446744073709551616,
+};
+use constant NAN => -sin(INF);
+
+my $NEG_ZERO = unpack 'd<', "\0\0\0\0\0\0\0\x80";
+
+# Rounds to an IEEE double (a no-op for values that already are one).
+sub num { return unpack 'd', pack 'd', $_[0] }
+
+sub signbit { return ord(substr(pack('d<', $_[0]), 7, 1)) & 0x80 ? 1 : 0 }
+
+sub is_nan { return $_[0] != $_[0] }
+
+sub neg_zero { return $NEG_ZERO }
+
+sub add {
+    my ($x, $y) = @_;
+    my $r = num($x + $y);
+    return $r unless $r == 0;
+    return signbit($x) && signbit($y) ? $NEG_ZERO : 0.0;
+}
+
+sub sub_ {
+    my ($x, $y) = @_;
+    my $r = num($x - $y);
+    return $r unless $r == 0;
+    return signbit($x) && !signbit($y) ? $NEG_ZERO : 0.0;
+}
+
+sub mul {
+    my ($x, $y) = @_;
+    my $r = num($x * $y);
+    return $r unless $r == 0;
+    return signbit($x) != signbit($y) ? $NEG_ZERO : 0.0;
+}
+
+sub div {
+    my ($x, $y) = @_;
+    if ($y == 0) {
+        return NAN if $x == 0 || is_nan($x);
+        return signbit($x) != signbit($y) ? -(INF) : INF;
+    }
+    my $r = num($x / $y);
+    return $r unless $r == 0;
+    return signbit($x) != signbit($y) ? $NEG_ZERO : 0.0;
+}
+
+sub floor { return num(POSIX::floor($_[0])) }
+
+# Lua's a % b, computed as LuaJIT does: a - floor(a / b) * b.
+sub mod {
+    my ($x, $y) = @_;
+    return sub_($x, mul(floor(div($x, $y)), $y));
+}
+
+# Perl's integer fast path drops the sign of a zero base for positive
+# integer exponents; C's pow keeps it for odd ones.
+sub pow {
+    my ($x, $y) = @_;
+    return _is_odd_integer($y) ? num($x) : 0.0 if $x == 0 && $y > 0;
+    return num(POSIX::pow($x, $y));
+}
+
+sub _is_odd_integer { my ($y) = @_; return $y == int($y) && abs($y) < TWO_63 && POSIX::fmod($y, 2) != 0 }
+
+sub unm {
+    my ($x) = @_;
+    return signbit($x) ? 0.0 : $NEG_ZERO if $x == 0;
+    return num(-$x);
+}
+
+# tostring() of a number: "%.14g", with LuaJIT's spelling of inf and nan.
+sub to_string {
+    my ($x) = @_;
+    return 'nan' if is_nan($x);
+    return $x > 0 ? 'inf' : '-inf' if $x == INF || $x == -(INF);
+    return sprintf '%.14g', $x;
+}
+
+# Canonical, collision-free table key text for a number.
+sub key_string {
+    my ($x) = @_;
+    return '0' if $x == 0;
+    return int($x) if $x == int($x) && abs($x) < 1e15;
+    return sprintf '%.17g', $x;
+}
+
+my $SPACE = qr/[ \t\n\x0b\f\r]/;
+
+# lj_strscan: the number syntax shared by tonumber(), arithmetic on
+# strings and numeric literals. Returns a number or undef. Surrounding
+# whitespace is allowed; an embedded NUL is not.
+sub scan {
+    my ($s) = @_;
+    return undef unless defined $s;
+    $s =~ s/\A$SPACE+//;
+    $s =~ s/$SPACE+\z//;
+    my $neg = 0;
+    if ($s =~ s/\A([+-])//) {
+        $neg = $1 eq '-';
+    }
+    return undef if $s eq '';
+    # LuaJIT rejects an exponent whose value reaches 2^20.
+    my $exp_mark = $s =~ /\A0[xX]/ ? '[pP]' : '[eE]';
+    return undef if $s =~ /$exp_mark[+-]?0*([0-9]+)\z/ && (length($1) > 7 || $1 >= 1048576);
+    my $value;
+    if (ord($s) >= ord('A')) {
+        if    ($s =~ /\A(?:inf|infinity)\z/i) { $value = INF }
+        elsif ($s =~ /\Anan\z/i)              { $value = NAN }
+        else                                  { return undef }
+    }
+    elsif ($s =~ /\A0[xX]((?=\.?[0-9a-fA-F])[0-9a-fA-F]*)(?:\.([0-9a-fA-F]*))?(?:[pP]([+-]?[0-9]+))?\z/) {
+        $value = _hex_to_double($1, defined $2 ? $2 : '', defined $3 ? $3 : 0);
+    }
+    elsif ($s =~ /\A(?=\.?[0-9])[0-9]*(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?\z/) {
+        my ($n, $unparsed) = POSIX::strtod($s);
+        return undef if $unparsed;
+        $value = num($n);
+    }
+    else {
+        return undef;
+    }
+    return $neg ? unm($value) : $value;
+}
+
+# Correctly rounded (round-half-even) conversion of a hex mantissa and
+# binary exponent, including the reduced precision of subnormals.
+sub _hex_to_double {
+    my ($int_digits, $frac_digits, $exp) = @_;
+    my $digits = $int_digits . $frac_digits;
+    my $bits   = unpack 'B*', pack 'H*', (length($digits) % 2 ? "0$digits" : $digits);
+    $bits =~ s/\A0+//;
+    return 0.0 if $bits eq '';
+
+    my $shift    = $exp - 4 * length($frac_digits);
+    my $len      = length $bits;
+    my $exponent = $len - 1 + $shift;       # of the leading bit
+    my $prec     = 53;
+    $prec -= -1022 - $exponent if $exponent < -1022;
+    return INF if $exponent > 1023;
+    return 0.0 if $prec < 0;
+
+    # oct() warns past 32 bits on principle; these never exceed 53.
+    no warnings 'portable';
+    return num(POSIX::ldexp(oct("0b$bits"), $shift)) if $len <= $prec;
+
+    my $kept   = substr($bits, 0, $prec);
+    my $round  = substr($bits, $prec, 1);
+    my $sticky = substr($bits, $prec + 1) =~ /1/;
+    my $mantissa = $prec ? oct("0b$kept") : 0;
+    $mantissa++ if $round eq '1' && ($sticky || ($mantissa & 1));
+    return num(POSIX::ldexp($mantissa, $shift + $len - $prec));
+}
+
+# (int32_t)n as LuaJIT's library functions apply it: truncation, and
+# INT32_MIN for anything out of range or NaN.
+sub to_int32 {
+    my $t = int $_[0];
+    return $t >= INT32_MIN && $t <= 2147483647 ? $t : INT32_MIN;
+}
+
+# (int64_t)n: truncation, INT64_MIN when out of range or NaN. Returned
+# as a Perl integer, not a float, so sprintf's integer formats see it exactly.
+sub to_int64 {
+    my $t = int $_[0];
+    $t = INT64_MIN unless $t >= INT64_MIN && $t < TWO_63;
+    return 0 + sprintf '%.0f', $t;
+}
+
+# (uint64_t)n as LuaJIT computes it, returned as the same 64 bits in a
+# signed Perl integer (Perl's %u/%x/%o print it unsigned).
+sub to_uint64 {
+    my ($x) = @_;
+    return $x >= TWO_63 ? to_int64($x - TWO_64) : to_int64($x);
+}
+
+# bit.tobit: round to nearest even, then the low 32 bits, signed.
+sub tobit {
+    return unpack 'l<', pack 'd<', num($_[0] + 6755399441055744.0);
+}
+
+1;
+
 package PureLua::Table;
 
 use strict;
 use warnings;
 
+use Scalar::Util ();
+
+
+# A Lua table laid out exactly as LuaJIT 2.1 lays it out (lj_tab.c): an
+# array part for integer keys 0..asize-1 and a power-of-two hash part
+# with Brent-style collision chains, resized by the same counting rule at
+# the same moments. Values live in {map}; the layout only decides where
+# each key sits. It matters because `#t` on a table with holes and the
+# pairs() order both follow from the layout, and device scripts rely on
+# both (e.g. a checksum loop up to #msgBytes after writing msgBytes[12]
+# but not msgBytes[11]).
+#
+# Integer-keyed tables come out identical to LuaJIT's. LuaJIT hashes
+# strings by a randomly seeded interning id and objects by address, so
+# where those keys share a hash part with integer keys, LuaJIT's own
+# layout varies between runs and no single layout is more correct.
+
+use constant {
+    MAX_ABITS => 28,
+    MAX_ASIZE => (1 << 27) + 1,
+    MAX_HBITS => 26,
+    INT32_MAX => 2147483647,
+};
+
+# Node fields.
+use constant { N_CK => 0, N_KEY => 1, N_NEXT => 2 };
+
+# Value stored in a template table for a key that must survive into
+# the copy without a value (see _dup).
+our $KEEP_KEY = \'keep-key';
+
+my %STRING_ID;
+my $next_string_id = 0;
+
 sub new {
-    return bless { map => {}, order => [] }, shift;
+    my ($class, $asize, $hbits) = @_;
+    my $self = bless { map => {}, asize => $asize // 0 }, $class;
+    $self->_new_hash_part($hbits // 0);
+    return $self;
 }
 
 # Wraps a plain Perl string as a Lua string value (PureLua::Eval's
@@ -33,50 +272,373 @@ sub _normalize_key {
     die "table index is nil\n" unless defined $key;
     return "s:$$key" if ref($key) eq 'PureLua::Str';
     return "r:$key"  if ref $key;
-    my $n = $key + 0;
-    $n = int($n) if $n == int($n);
-    return "n:$n";
+    die "table index is NaN\n" if PureLua::Number::is_nan($key);
+    return 'n:' . PureLua::Number::key_string($key);
 }
 
 sub get {
     my ($self, $key) = @_;
     return undef unless defined $key;
+    return undef if !ref($key) && PureLua::Number::is_nan($key);
     my $entry = $self->{map}{ _normalize_key($key) };
     return defined($entry) ? $entry->[1] : undef;
 }
 
+# t[key] = value. Like LuaJIT, storing nil under an absent key still
+# creates the key's slot, which can trigger a resize.
 sub set {
     my ($self, $key, $value) = @_;
     my $ck = _normalize_key($key);
-    if (!defined $value) {
-        if (exists $self->{map}{$ck}) {
-            delete $self->{map}{$ck};
-            @{ $self->{order} } = grep { $_ ne $ck } @{ $self->{order} };
-        }
-        return;
-    }
-    push @{ $self->{order} }, $ck unless exists $self->{map}{$ck};
-    $self->{map}{$ck} = [ $key, $value ];
+    $key = 0 if !ref($key) && $key == 0; # Lua stores a -0 key as +0
+    $self->_place($ck, $key);
+    if (defined $value) { $self->{map}{$ck} = [ $key, $value ]; }
+    else                { delete $self->{map}{$ck}; }
+    return;
 }
 
-# [key, value] pairs in insertion order (real Lua's pairs() order is
-# unspecified; insertion order is a convenient, deterministic choice).
+# [key, value] pairs in LuaJIT's traversal order: array part, then hash nodes.
 sub pairs_list {
     my ($self) = @_;
-    return [ map { $self->{map}{$_} } @{ $self->{order} } ];
+    my $map = $self->{map};
+    my @out;
+    for my $i (0 .. $self->{asize} - 1) {
+        my $e = $map->{"n:$i"};
+        push @out, $e if $e;
+    }
+    for my $node (@{ $self->{nodes} }) {
+        next unless defined $node->[N_CK];
+        my $e = $map->{ $node->[N_CK] };
+        push @out, $e if $e;
+    }
+    return \@out;
 }
 
-# Lua's `#t`: a border (n where t[n]~=nil and t[n+1]==nil), found by a
-# linear scan from 1. Correct for the sequential-from-1 arrays these
-# scripts build; NOT verified against real Lua for sparse or 0-based
-# tables - see design doc gotcha #1 (needs an empirical luajit check
-# against a `bodyBytes`-shaped table before trusting this further).
+# `#t` by lj_tab_len: a border found from the array part's size, then,
+# if the array is full and a hash part exists, by widening search.
 sub lua_length {
     my ($self) = @_;
-    return 0 unless defined $self->get(1);
-    my $n = 1;
-    $n++ while defined $self->get($n + 1);
-    return $n;
+    my $map = $self->{map};
+    my $hi = $self->{asize};
+    $hi-- if $hi;
+    if ($hi > 0 && !exists $map->{"n:$hi"}) {
+        my $lo = 0;
+        while ($hi - $lo > 1) {
+            my $mid = ($lo + $hi) >> 1;
+            if (exists $map->{"n:$mid"}) { $lo = $mid } else { $hi = $mid }
+        }
+        return $lo;
+    }
+    return $hi unless $self->{hmask};
+
+    my $lo = $hi;
+    $hi++;
+    while (exists $map->{"n:$hi"}) {
+        $lo = $hi;
+        $hi += $hi;
+        if ($hi > INT32_MAX - 2) {
+            $lo = 1;
+            $lo++ while exists $map->{"n:$lo"};
+            return $lo - 1;
+        }
+    }
+    while ($hi - $lo > 1) {
+        my $mid = ($lo + $hi) >> 1;
+        if (exists $map->{"n:$mid"}) { $lo = $mid } else { $hi = $mid }
+    }
+    return $lo;
+}
+
+sub asize      { return $_[0]{asize} }
+sub hash_bits  { my ($self) = @_; return $self->{hmask} ? _fls($self->{hmask}) + 1 : 0 }
+
+# Gives key a slot without storing a value (lj_tab_set's slot lookup).
+sub place {
+    my ($self, $key) = @_;
+    my $ck = _normalize_key($key);
+    $key = 0 if !ref($key) && $key == 0;
+    $self->_place($ck, $key);
+    return;
+}
+
+# Stores into an array slot that is known to exist (BC_TSETM).
+sub set_array_slot {
+    my ($self, $i, $value) = @_;
+    if (defined $value) { $self->{map}{"n:$i"} = [ $i, $value ]; }
+    else                { delete $self->{map}{"n:$i"}; }
+    return;
+}
+
+# Stores a value for a template table, where $KEEP_KEY marks a key that
+# the copy keeps without a value.
+sub set_template_value {
+    my ($self, $key, $value) = @_;
+    my $ck = _normalize_key($key);
+    $key = 0 if !ref($key) && $key == 0;
+    if (defined $value) { $self->{map}{$ck} = [ $key, $value ]; }
+    else                { delete $self->{map}{$ck}; }
+    return;
+}
+
+# A copy with the same layout, as lj_tab_dup makes from a template.
+sub dup {
+    my ($self) = @_;
+    my $copy = bless {
+        asize   => $self->{asize},
+        hmask   => $self->{hmask},
+        freetop => $self->{freetop},
+        nodes   => [ map { [@$_] } @{ $self->{nodes} } ],
+    }, ref $self;
+    my %map;
+    while (my ($ck, $e) = each %{ $self->{map} }) {
+        $map{$ck} = [@$e] unless ref $e->[1] && $e->[1] == $KEEP_KEY;
+    }
+    $copy->{map} = \%map;
+    return $copy;
+}
+
+sub resize {
+    my ($self, $asize, $hbits) = @_;
+    my $old_asize = $self->{asize};
+    my $old_nodes = $self->{nodes};
+    my $old_hmask = $self->{hmask};
+    die "table overflow\n" if $asize > MAX_ASIZE;
+    $self->{asize} = $asize if $asize > $old_asize;
+    $self->_new_hash_part($hbits);
+    if ($asize < $old_asize) {
+        $self->{asize} = $asize;
+        for my $i ($asize .. $old_asize - 1) {
+            $self->_place("n:$i", $i) if exists $self->{map}{"n:$i"};
+        }
+    }
+    if ($old_hmask > 0) {
+        for my $node (@$old_nodes) {
+            my $ck = $node->[N_CK];
+            $self->_place($ck, $node->[N_KEY]) if defined $ck && exists $self->{map}{$ck};
+        }
+    }
+    return;
+}
+
+sub _new_hash_part {
+    my ($self, $hbits) = @_;
+    if (!$hbits) {
+        @$self{qw(hmask nodes freetop)} = (0, [], 0);
+        return;
+    }
+    die "table overflow\n" if $hbits > MAX_HBITS;
+    my $hsize = 1 << $hbits;
+    @$self{qw(hmask nodes freetop)} = ($hsize - 1, [ map { [ undef, undef, -1 ] } 1 .. $hsize ], $hsize);
+    return;
+}
+
+sub _array_index {
+    my ($key) = @_;
+    return undef if ref $key;
+    return undef unless $key == int($key) && $key >= -2147483648 && $key <= INT32_MAX;
+    return int $key;
+}
+
+sub _place {
+    my ($self, $ck, $key) = @_;
+    my $k = _array_index($key);
+    return if defined $k && $k >= 0 && $k < $self->{asize};
+    return if defined $self->_find_node($ck, $key);
+    $self->_new_key($ck, $key);
+    return;
+}
+
+sub _find_node {
+    my ($self, $ck, $key) = @_;
+    return undef unless $self->{hmask};
+    my $nodes = $self->{nodes};
+    my $i = $self->_main_position($key);
+    while ($i >= 0) {
+        my $ndck = $nodes->[$i][N_CK];
+        return $i if defined $ndck && $ndck eq $ck;
+        $i = $nodes->[$i][N_NEXT];
+    }
+    return undef;
+}
+
+sub _live {
+    my ($self, $node) = @_;
+    return defined $node->[N_CK] && exists $self->{map}{ $node->[N_CK] };
+}
+
+# lj_tab_newkey: the key's main node if that is free, otherwise a free
+# node taken from the top, moving the occupant if it is out of place.
+sub _new_key {
+    my ($self, $ck, $key) = @_;
+    my $nodes = $self->{nodes};
+    my $n = $self->{hmask} ? $self->_main_position($key) : 0;
+    if (!$self->{hmask} || $self->_live($nodes->[$n])) {
+        my $free = $self->{freetop};
+        while (1) {
+            if ($free == 0) {
+                $self->_rehash($key);
+                $self->_place($ck, $key);
+                return;
+            }
+            $free--;
+            last unless defined $nodes->[$free][N_CK];
+        }
+        $self->{freetop} = $free;
+        my $collide = $self->_main_position($nodes->[$n][N_KEY]);
+        if ($collide != $n) {
+            $collide = $nodes->[$collide][N_NEXT] while $nodes->[$collide][N_NEXT] != $n;
+            $nodes->[$collide][N_NEXT] = $free;
+            @{ $nodes->[$free] } = @{ $nodes->[$n] };
+            $nodes->[$n][N_NEXT] = -1;
+            $self->_rechain_resurrected($n, $free);
+        }
+        else {
+            $nodes->[$free][N_NEXT] = $nodes->[$n][N_NEXT];
+            $nodes->[$n][N_NEXT] = $free;
+            $n = $free;
+        }
+    }
+    # The main node's old key, if any, was dead or has just been moved.
+    $nodes->[$n][N_CK]  = $ck;
+    $nodes->[$n][N_KEY] = $key;
+    return;
+}
+
+# The "pseudo-resurrected string keys" pass of lj_tab_newkey.
+sub _rechain_resurrected {
+    my ($self, $n, $f) = @_;
+    my $nodes = $self->{nodes};
+    while ($nodes->[$f][N_NEXT] >= 0) {
+        my $nn = $nodes->[$f][N_NEXT];
+        if ($self->_live($nodes->[$nn]) && $self->_main_position($nodes->[$nn][N_KEY]) == $n) {
+            $nodes->[$f][N_NEXT]  = $nodes->[$nn][N_NEXT];
+            $nodes->[$nn][N_NEXT] = $nodes->[$n][N_NEXT];
+            $nodes->[$n][N_NEXT]  = $nn;
+            while (($nn = $nodes->[$f][N_NEXT]) >= 0) {
+                if ($self->_live($nodes->[$nn])) {
+                    my $mn = $self->_main_position($nodes->[$nn][N_KEY]);
+                    if ($mn != $f && $mn != $nn) {
+                        $nodes->[$f][N_NEXT]  = $nodes->[$nn][N_NEXT];
+                        $nodes->[$nn][N_NEXT] = $nodes->[$mn][N_NEXT];
+                        $nodes->[$mn][N_NEXT] = $nn;
+                    }
+                    else {
+                        $f = $nn;
+                    }
+                }
+                else {
+                    $f = $nn;
+                }
+            }
+            last;
+        }
+        $f = $nn;
+    }
+    return;
+}
+
+sub _rehash {
+    my ($self, $extra_key) = @_;
+    my @bins = (0) x MAX_ABITS;
+    my $na = $self->_count_array(\@bins);
+    my $total = 1 + $na;
+    for my $node (@{ $self->{nodes} }) {
+        next unless $self->_live($node);
+        $na += _count_int($node->[N_KEY], \@bins);
+        $total++;
+    }
+    $na += _count_int($extra_key, \@bins);
+    my ($in_array, $asize) = _best_asize(\@bins, $na);
+    $self->resize($asize, hbits_for_size($total - $in_array));
+    return;
+}
+
+sub _count_array {
+    my ($self, $bins) = @_;
+    my $asize = $self->{asize};
+    return 0 unless $asize;
+    my ($na, $i) = (0, 0);
+    for my $b (0 .. MAX_ABITS - 1) {
+        my $top = 2 << $b;
+        if ($top >= $asize) {
+            $top = $asize - 1;
+            last if $i > $top;
+        }
+        my $n = 0;
+        for (; $i <= $top; $i++) {
+            $n++ if exists $self->{map}{"n:$i"};
+        }
+        $bins->[$b] += $n;
+        $na += $n;
+    }
+    return $na;
+}
+
+sub _count_int {
+    my ($key, $bins) = @_;
+    my $k = _array_index($key);
+    return 0 unless defined $k && $k >= 0 && $k < MAX_ASIZE;
+    $bins->[ $k > 2 ? _fls($k - 1) : 0 ]++;
+    return 1;
+}
+
+sub _best_asize {
+    my ($bins, $nn) = @_;
+    my ($na, $sz, $sum) = (0, 0, 0);
+    for (my $b = 0; 2 * $nn > (1 << $b) && $sum != $nn; $b++) {
+        my $c = $bins->[$b] // 0;
+        if ($c > 0 && 2 * ($sum += $c) > (1 << $b)) {
+            $sz = (2 << $b) + 1;
+            $na = $sum;
+        }
+    }
+    return ($na, $sz);
+}
+
+sub hbits_for_size {
+    my ($s) = @_;
+    return 0 unless $s;
+    return $s == 1 ? 1 : 1 + _fls($s - 1);
+}
+
+sub _fls {
+    my ($x) = @_;
+    my $r = 0;
+    $r++ while $x >>= 1;
+    return $r;
+}
+
+sub _rol32 {
+    my ($x, $n) = @_;
+    return (($x << $n) | ($x >> (32 - $n))) & 0xFFFFFFFF;
+}
+
+# hashrot, the x86/x64 variant.
+sub _hashrot {
+    my ($lo, $hi) = @_;
+    $lo ^= $hi;              $hi = _rol32($hi, 14);
+    $lo = ($lo - $hi) & 0xFFFFFFFF; $hi = _rol32($hi, 5);
+    $hi ^= $lo;              $hi = ($hi - _rol32($lo, 13)) & 0xFFFFFFFF;
+    return $hi;
+}
+
+sub _main_position {
+    my ($self, $key) = @_;
+    my $hash;
+    if (!ref $key) {
+        my ($lo, $hi) = unpack 'VV', pack 'd<', $key;
+        $hash = _hashrot($lo, ($hi << 1) & 0xFFFFFFFF);
+    }
+    elsif (ref($key) eq 'PureLua::Str') {
+        $hash = $STRING_ID{$$key} //= $next_string_id++;
+    }
+    elsif (ref($key) eq 'PureLua::Boolean') {
+        $hash = $$key ? 1 : 0;
+    }
+    else {
+        my $addr = Scalar::Util::refaddr($key);
+        $hash = _hashrot($addr & 0xFFFFFFFF, ($addr >> 32) & 0xFFFFFFFF);
+    }
+    return $hash & $self->{hmask};
 }
 
 1;
@@ -86,9 +648,10 @@ package PureLua::Lexer;
 use strict;
 use warnings;
 
-# Lua 5.1 lexer, scoped to what the Midea device-protocol scripts actually
-# use (see .notes/2026-11-16-pure-perl-lua-engine-design.md): no goto
-# labels (5.2+), no hex floats (5.2+), no \xXX escapes (5.2+).
+
+# Lua 5.1 lexer with LuaJIT 2.1's lexical extensions: hex float literals
+# and the \xXX, \z and \u{XXX} escapes. Not supported: goto labels and
+# FFI number suffixes (5LL, 1i), which fail as syntax errors.
 
 my %KEYWORDS = map { $_ => 1 } qw(
     and break do else elseif end false for function if in
@@ -260,12 +823,15 @@ sub _read_long_bracket_body {
     $self->_error("unterminated long bracket opened at line $open_line") if $idx < 0;
 
     my $content = substr($src, $start, $idx - $start);
-    my $nl_count = () = $content =~ /\n/g;
-    $self->{line} += $nl_count;
     $self->{pos} = $idx + length($close);
 
+    # Every newline sequence reads as "\n", as in real Lua.
+    $content =~ s/\r\n|\n\r|\r/\n/g;
+    my $nl_count = () = $content =~ /\n/g;
+    $self->{line} += $nl_count;
+
     # A newline right after the opening bracket is dropped.
-    $content =~ s/\A\r\n|\A\n\r|\A\n|\A\r//;
+    $content =~ s/\A\n//;
     return $content;
 }
 
@@ -315,6 +881,33 @@ sub _read_escape {
         $self->_skip_newline;
         return "\n";
     }
+    if ($e eq 'x') {
+        my $hex = substr($src, $self->{pos} + 1, 2);
+        $self->_error("invalid escape sequence '\\x$hex'") unless $hex =~ /\A[0-9a-fA-F]{2}\z/;
+        $self->{pos} += 3;
+        return chr(hex $hex);
+    }
+    if ($e eq 'z') {
+        $self->{pos}++;
+        while ($self->{pos} < length($src)) {
+            my $c = substr($src, $self->{pos}, 1);
+            if    ($c eq "\n" || $c eq "\r") { $self->_skip_newline; }
+            elsif ($c =~ /[ \t\x0b\f]/)     { $self->{pos}++; }
+            else                            { last; }
+        }
+        return '';
+    }
+    if ($e eq 'u') {
+        pos($src) = $self->{pos} + 1;
+        $self->_error("invalid escape sequence '\\u'") unless $src =~ /\G\{([0-9a-fA-F]+)\}/gc;
+        my $digits = $1;
+        my $code   = hex $digits;
+        $self->_error("invalid escape sequence '\\u{$digits}'") if length($digits) > 8 || $code > 0x10FFFF;
+        $self->{pos} = pos($src);
+        my $char = chr $code;
+        utf8::encode($char);
+        return $char;
+    }
     if ($e =~ /[0-9]/) {
         my $digits = '';
         for (1 .. 3) {
@@ -330,23 +923,25 @@ sub _read_escape {
     $self->_error("invalid escape sequence '\\$e' (string opened at line $start_line)");
 }
 
+# Collects a numeral the way LuaJIT's lexer does (identifier characters,
+# dots, and a sign right after the exponent letter), then converts the
+# whole text, so "3x" or "1..2" is one malformed number, not two tokens.
 sub _read_number {
     my ($self) = @_;
-    my $src = $self->{src};
-    pos($src) = $self->{pos};
-
-    if ($src =~ /\G0[xX]([0-9a-fA-F]+)/gc) {
-        $self->{pos} = pos($src);
-        return hex($1);
+    my $src  = $self->{src};
+    my $exp  = substr($src, $self->{pos}, 2) =~ /\A0[xX]/ ? 'p' : 'e';
+    my $text = '';
+    my $prev = '';
+    while ($self->{pos} < length $src) {
+        my $c = substr($src, $self->{pos}, 1);
+        last unless $c =~ /[0-9A-Za-z_.]/ || ord($c) >= 0x80 || ($c =~ /[+-]/ && lc($prev) eq $exp);
+        $text .= $c;
+        $prev = $c;
+        $self->{pos}++;
     }
-
-    if ($src =~ m{\G(?:\d+\.\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)}g) {
-        my $text = $&;
-        $self->{pos} = pos($src);
-        return $text + 0;
-    }
-
-    $self->_error("malformed number");
+    my $value = PureLua::Number::scan($text);
+    $self->_error("malformed number near '$text'") unless defined $value && $text =~ /\A[0-9.]/;
+    return $value;
 }
 
 1;
@@ -355,190 +950,461 @@ package PureLua::Pattern;
 
 use strict;
 use warnings;
+no warnings 'recursion';
 
-# A Lua pattern matcher scoped to exactly the vocabulary the Midea
-# device-protocol corpus actually uses (see
-# .notes/2026-11-16-pure-perl-lua-engine-design.md): literal substrings,
-# the %d escape class, character sets [...]/[^...] (with %d and a-z
-# style ranges inside), and +/* quantifiers. No anchors (^/$), no
-# captures, no %a/%s/%w/etc. classes, no %b/%f, no lazy '-' quantifier.
+# Lua string patterns, as implemented by LuaJIT 2.1: a line-by-line port
+# of the matcher in Lua 5.1's lstrlib.c (match, max_expand, min_expand,
+# captures, %b, %f, back-references), plus the two places LuaJIT departs
+# from 5.1: the %g class and a nesting limit on the recursive matcher
+# ("pattern too complex"). t/pattern_fuzz.t checks it against luajit.
 #
-# Implemented by translating the restricted pattern into an equivalent
-# Perl regex (the two languages agree closely enough for this subset)
-# rather than writing a bespoke matcher. Anything outside the supported
-# vocabulary is an explicit die, never a silent mismatch - a pattern that
-# doesn't do what it looks like is a worse outcome than a loud error.
+# The recursion structure deliberately mirrors the C code (recursive
+# calls where C recurses, loops where C does `goto init`), because the
+# depth limit counts exactly those recursive calls.
+#
+# Interface conventions: subjects, patterns and results are plain Perl
+# strings; a position capture "()" is returned as a reference to its
+# 1-based offset, so callers can tell it from a string capture.
+#
+# Like the C code, the matcher treats a NUL byte in the pattern as its
+# end (_pc returns "\0" past the end too), while the plain-search
+# shortcut in find() sees the whole pattern.
 
-my %COMPILE_CACHE;
+use constant {
+    CAP_UNFINISHED => -1,
+    CAP_POSITION   => -2,
+    MAX_CAPTURES   => 32,
+    MAX_DEPTH      => 200,
+};
 
-sub _compile {
-    my ($lua_pattern) = @_;
-    return $COMPILE_CACHE{$lua_pattern} ||= do {
-        my $re_src = _translate($lua_pattern);
-        qr/$re_src/;
+my $SPECIALS = qr/[\^\$*+?.(\[%\-]/;
+
+sub _new_state {
+    my ($s, $p) = @_;
+    return {
+        s     => $s,
+        slen  => length $s,
+        p     => $p,
+        plen  => length $p,
+        level => 0,
+        depth => 0,
+        cap   => [],
     };
 }
 
-sub _translate {
-    my ($pattern) = @_;
+sub _reset {
+    my ($ms) = @_;
+    $ms->{level} = 0;
+    $ms->{depth} = 0;
+}
+
+# Pattern character at $i; "\0" past the end, as in C.
+sub _pc {
+    my ($ms, $i) = @_;
+    return $i < $ms->{plen} ? substr($ms->{p}, $i, 1) : "\0";
+}
+
+# Subject byte at $i; 0 past the end (Lua strings are NUL-terminated).
+sub _sc {
+    my ($ms, $i) = @_;
+    return $i < $ms->{slen} ? ord(substr($ms->{s}, $i, 1)) : 0;
+}
+
+# Character classes are those of the C locale: ASCII only.
+my %CLASS_TEST = (
+    a => sub { ($_[0] >= 65 && $_[0] <= 90) || ($_[0] >= 97 && $_[0] <= 122) },
+    c => sub { $_[0] < 32 || $_[0] == 127 },
+    d => sub { $_[0] >= 48 && $_[0] <= 57 },
+    g => sub { $_[0] >= 33 && $_[0] <= 126 },
+    l => sub { $_[0] >= 97 && $_[0] <= 122 },
+    p => sub {
+        my $c = $_[0];
+        ($c >= 33 && $c <= 47) || ($c >= 58 && $c <= 64) || ($c >= 91 && $c <= 96) || ($c >= 123 && $c <= 126);
+    },
+    s => sub { ($_[0] >= 9 && $_[0] <= 13) || $_[0] == 32 },
+    u => sub { $_[0] >= 65 && $_[0] <= 90 },
+    w => sub {
+        my $c = $_[0];
+        ($c >= 48 && $c <= 57) || ($c >= 65 && $c <= 90) || ($c >= 97 && $c <= 122);
+    },
+    x => sub {
+        my $c = $_[0];
+        ($c >= 48 && $c <= 57) || ($c >= 65 && $c <= 70) || ($c >= 97 && $c <= 102);
+    },
+    z => sub { $_[0] == 0 },
+);
+
+sub _match_class {
+    my ($c, $cl) = @_;
+    (my $lower = $cl) =~ tr/A-Z/a-z/;
+    my $test = $CLASS_TEST{$lower} or return ord($cl) == $c ? 1 : 0;
+    my $res = $test->($c) ? 1 : 0;
+    return $cl =~ /\A[a-z]\z/ ? $res : 1 - $res;
+}
+
+# $p is the index of '[', $ec the index of the closing ']'.
+sub _match_bracket_class {
+    my ($ms, $c, $p, $ec) = @_;
+    my $sig = 1;
+    if (_pc($ms, $p + 1) eq '^') {
+        $sig = 0;
+        $p++;
+    }
+    while (++$p < $ec) {
+        my $pc = _pc($ms, $p);
+        if ($pc eq '%') {
+            $p++;
+            return $sig if _match_class($c, _pc($ms, $p));
+        }
+        elsif (_pc($ms, $p + 1) eq '-' && $p + 2 < $ec) {
+            $p += 2;
+            return $sig if ord(_pc($ms, $p - 2)) <= $c && $c <= ord(_pc($ms, $p));
+        }
+        elsif (ord($pc) == $c) {
+            return $sig;
+        }
+    }
+    return 1 - $sig;
+}
+
+sub _single_match {
+    my ($ms, $c, $p, $ep) = @_;
+    my $pc = _pc($ms, $p);
+    return 1 if $pc eq '.';
+    return _match_class($c, _pc($ms, $p + 1)) if $pc eq '%';
+    return _match_bracket_class($ms, $c, $p, $ep - 1) if $pc eq '[';
+    return ord($pc) == $c ? 1 : 0;
+}
+
+# Index just past the single-character class starting at $p.
+sub _class_end {
+    my ($ms, $p) = @_;
+    my $c = _pc($ms, $p++);
+    if ($c eq '%') {
+        die "malformed pattern (ends with '%')\n" if _pc($ms, $p) eq "\0";
+        return $p + 1;
+    }
+    if ($c eq '[') {
+        $p++ if _pc($ms, $p) eq '^';
+        do {
+            die "malformed pattern (missing ']')\n" if _pc($ms, $p) eq "\0";
+            my $cc = _pc($ms, $p++);
+            $p++ if $cc eq '%' && _pc($ms, $p) ne "\0";
+        } while (_pc($ms, $p) ne ']');
+        return $p + 1;
+    }
+    return $p;
+}
+
+sub _match_balance {
+    my ($ms, $s, $p) = @_;
+    die "unbalanced pattern\n" if _pc($ms, $p) eq "\0" || _pc($ms, $p + 1) eq "\0";
+    my $open  = ord(_pc($ms, $p));
+    my $close = ord(_pc($ms, $p + 1));
+    return undef if _sc($ms, $s) != $open;
+    my $cont = 1;
+    while (++$s < $ms->{slen}) {
+        my $c = _sc($ms, $s);
+        if ($c == $close) {
+            return $s + 1 if --$cont == 0;
+        }
+        elsif ($c == $open) {
+            $cont++;
+        }
+    }
+    return undef;
+}
+
+sub _max_expand {
+    my ($ms, $s, $p, $ep) = @_;
+    my $i = 0;
+    $i++ while $s + $i < $ms->{slen} && _single_match($ms, _sc($ms, $s + $i), $p, $ep);
+    while ($i >= 0) {
+        my $res = _match($ms, $s + $i, $ep + 1);
+        return $res if defined $res;
+        $i--;
+    }
+    return undef;
+}
+
+sub _min_expand {
+    my ($ms, $s, $p, $ep) = @_;
+    while (1) {
+        my $res = _match($ms, $s, $ep + 1);
+        return $res if defined $res;
+        return undef unless $s < $ms->{slen} && _single_match($ms, _sc($ms, $s), $p, $ep);
+        $s++;
+    }
+}
+
+sub _start_capture {
+    my ($ms, $s, $p, $what) = @_;
+    my $level = $ms->{level};
+    die "too many captures\n" if $level >= MAX_CAPTURES;
+    $ms->{cap}[$level] = [ $s, $what ];
+    $ms->{level} = $level + 1;
+    my $res = _match($ms, $s, $p);
+    $ms->{level}-- unless defined $res;
+    return $res;
+}
+
+sub _capture_to_close {
+    my ($ms) = @_;
+    for (my $level = $ms->{level} - 1; $level >= 0; $level--) {
+        return $level if $ms->{cap}[$level][1] == CAP_UNFINISHED;
+    }
+    die "invalid pattern capture\n";
+}
+
+sub _end_capture {
+    my ($ms, $s, $p) = @_;
+    my $l = _capture_to_close($ms);
+    $ms->{cap}[$l][1] = $s - $ms->{cap}[$l][0];
+    my $res = _match($ms, $s, $p);
+    $ms->{cap}[$l][1] = CAP_UNFINISHED unless defined $res;
+    return $res;
+}
+
+sub _match_capture {
+    my ($ms, $s, $digit) = @_;
+    my $l = ord($digit) - ord('1');
+    die "invalid capture index\n"
+        if $l < 0 || $l >= $ms->{level} || $ms->{cap}[$l][1] == CAP_UNFINISHED;
+    my ($init, $len) = @{ $ms->{cap}[$l] };
+    # A position capture has no text: C compares (size_t)CAP_POSITION, which never fits.
+    return undef if $len < 0;
+    return undef if $ms->{slen} - $s < $len;
+    return undef if substr($ms->{s}, $init, $len) ne substr($ms->{s}, $s, $len);
+    return $s + $len;
+}
+
+# Returns the subject index just past the match, or undef.
+sub _match {
+    my ($ms, $s, $p) = @_;
+    die "pattern too complex\n" if ++$ms->{depth} > MAX_DEPTH;
+    my $res = _match_here($ms, $s, $p);
+    $ms->{depth}--;
+    return $res;
+}
+
+sub _match_here {
+    my ($ms, $s, $p) = @_;
+    while (1) {
+        my $pc = _pc($ms, $p);
+
+        if ($pc eq '(') {
+            return _pc($ms, $p + 1) eq ')'
+                ? _start_capture($ms, $s, $p + 2, CAP_POSITION)
+                : _start_capture($ms, $s, $p + 1, CAP_UNFINISHED);
+        }
+        return _end_capture($ms, $s, $p + 1) if $pc eq ')';
+        return $s if $pc eq "\0";
+        if ($pc eq '$' && _pc($ms, $p + 1) eq "\0") {
+            return $s == $ms->{slen} ? $s : undef;
+        }
+
+        if ($pc eq '%') {
+            my $next = _pc($ms, $p + 1);
+            if ($next eq 'b') {
+                $s = _match_balance($ms, $s, $p + 2);
+                return undef unless defined $s;
+                $p += 4;
+                next;
+            }
+            if ($next eq 'f') {
+                $p += 2;
+                die "missing '[' after '%f' in pattern\n" unless _pc($ms, $p) eq '[';
+                my $ep       = _class_end($ms, $p);
+                my $previous = $s == 0 ? 0 : _sc($ms, $s - 1);
+                return undef
+                    if _match_bracket_class($ms, $previous, $p, $ep - 1)
+                    || !_match_bracket_class($ms, _sc($ms, $s), $p, $ep - 1);
+                $p = $ep;
+                next;
+            }
+            if ($next =~ /\A[0-9]\z/) {
+                $s = _match_capture($ms, $s, $next);
+                return undef unless defined $s;
+                $p += 2;
+                next;
+            }
+        }
+
+        my $ep = _class_end($ms, $p);
+        my $m  = $s < $ms->{slen} && _single_match($ms, _sc($ms, $s), $p, $ep);
+        my $quantifier = _pc($ms, $ep);
+        if ($quantifier eq '?') {
+            if ($m) {
+                my $res = _match($ms, $s + 1, $ep + 1);
+                return $res if defined $res;
+            }
+            $p = $ep + 1;
+            next;
+        }
+        return _max_expand($ms, $s, $p, $ep) if $quantifier eq '*';
+        return $m ? _max_expand($ms, $s + 1, $p, $ep) : undef if $quantifier eq '+';
+        return _min_expand($ms, $s, $p, $ep) if $quantifier eq '-';
+        return undef unless $m;
+        $s++;
+        $p = $ep;
+    }
+}
+
+sub _one_capture {
+    my ($ms, $i, $s, $e) = @_;
+    if ($i >= $ms->{level}) {
+        die "invalid capture index\n" unless $i == 0;
+        return substr($ms->{s}, $s, $e - $s);
+    }
+    my ($init, $len) = @{ $ms->{cap}[$i] };
+    die "unfinished capture\n" if $len == CAP_UNFINISHED;
+    if ($len == CAP_POSITION) {
+        my $position = $init + 1;
+        return \$position;
+    }
+    return substr($ms->{s}, $init, $len);
+}
+
+# With $whole_if_none, a pattern without captures yields the whole match.
+sub _captures {
+    my ($ms, $s, $e, $whole_if_none) = @_;
+    my $n = ($ms->{level} == 0 && $whole_if_none) ? 1 : $ms->{level};
+    return map { _one_capture($ms, $_, $s, $e) } 0 .. $n - 1;
+}
+
+# Lua 5.1's posrelat(init) - 1, clamped to [0, length].
+sub _start_offset {
+    my ($len, $init) = @_;
+    $init = defined $init ? int $init : 1;
+    my $start = $init >= 0 ? $init - 1 : $len + $init;
+    return $start < 0 ? 0 : $start > $len ? $len : $start;
+}
+
+sub _search {
+    my ($s, $p, $init, $on_match) = @_;
+    my $len    = length $s;
+    my $s1     = _start_offset($len, $init);
+    my $anchor = substr($p, 0, 1) eq '^';
+    my $ms     = _new_state($s, $anchor ? substr($p, 1) : $p);
+    do {
+        _reset($ms);
+        my $e = _match($ms, $s1, 0);
+        return $on_match->($ms, $s1, $e) if defined $e;
+    } while ($s1++ < $len && !$anchor);
+    return ();
+}
+
+# Returns (start, end, captures...), 1-based inclusive, or () if no match.
+sub find {
+    my ($s, $p, $init, $plain) = @_;
+    if ($plain || $p !~ $SPECIALS) {
+        my $at = index($s, $p, _start_offset(length $s, $init));
+        return $at < 0 ? () : ($at + 1, $at + length $p);
+    }
+    return _search($s, $p, $init, sub {
+        my ($ms, $s1, $e) = @_;
+        return ($s1 + 1, $e, _captures($ms, $s1, $e, 0));
+    });
+}
+
+# Returns the captures (the whole match if there are none), or () if no
+# match; in scalar context, the first of them.
+sub match {
+    my ($s, $p, $init) = @_;
+    my @caps = _search($s, $p, $init, sub {
+        my ($ms, $s1, $e) = @_;
+        return _captures($ms, $s1, $e, 1);
+    });
+    return wantarray ? @caps : $caps[0];
+}
+
+# Returns an iterator yielding each match's captures, then () once
+# exhausted (undef in scalar context). '^' is not an anchor here, as in Lua.
+sub gmatch_iterator {
+    my ($s, $p) = @_;
+    my $ms    = _new_state($s, $p);
+    my $start = 0;
+    return sub {
+        for (my $src = $start; $src <= $ms->{slen}; $src++) {
+            _reset($ms);
+            my $e = _match($ms, $src, 0);
+            next unless defined $e;
+            $start = $e == $src ? $e + 1 : $e;
+            my @caps = _captures($ms, $src, $e, 1);
+            return wantarray ? @caps : $caps[0];
+        }
+        return wantarray ? () : undef;
+    };
+}
+
+# Expands a gsub replacement string: %0 is the whole match, %1-%9 the
+# captures, % before anything else yields that character. A trailing %
+# yields a NUL byte, because LuaJIT reads the string's terminator there.
+sub _expand_template {
+    my ($ms, $template, $s, $e) = @_;
     my $out = '';
-    my $i   = 0;
-    my $len = length $pattern;
-
-    while ($i < $len) {
-        my $c = substr($pattern, $i, 1);
-
-        if ($c eq '%') {
-            my $n = substr($pattern, $i + 1, 1);
-            die "PureLua::Pattern: pattern ends with a dangling '%'\n" if $n eq '';
-            if ($n eq 'd') {
-                $out .= '\d';
-            }
-            elsif ($n =~ /[A-Za-z]/) {
-                die "PureLua::Pattern: unsupported pattern class '%$n' (only %d is implemented)\n";
-            }
-            else {
-                $out .= quotemeta($n);
-            }
-            $i += 2;
-            next;
-        }
-
-        if ($c eq '[') {
-            my ($set, $consumed) = _translate_set($pattern, $i);
-            $out .= $set;
-            $i += $consumed;
-            next;
-        }
-
-        if ($c eq '+' || $c eq '*') {
+    my $len = length $template;
+    for (my $i = 0; $i < $len; $i++) {
+        my $c = substr($template, $i, 1);
+        if ($c ne '%') {
             $out .= $c;
-            $i++;
             next;
         }
-
-        if ($c eq '.' || $c eq '^' || $c eq '$' || $c eq '(' || $c eq ')' || $c eq '-') {
-            die "PureLua::Pattern: unsupported pattern construct '$c' (out of documented scope)\n";
-        }
-
-        $out .= quotemeta($c);
         $i++;
+        my $d = $i < $len ? substr($template, $i, 1) : "\0";
+        if ($d !~ /\A[0-9]\z/) {
+            $out .= $d;
+        }
+        elsif ($d eq '0') {
+            $out .= substr($ms->{s}, $s, $e - $s);
+        }
+        else {
+            my $cap = _one_capture($ms, ord($d) - ord('1'), $s, $e);
+            $out .= ref $cap ? $$cap : $cap;
+        }
     }
     return $out;
 }
 
-sub _translate_set {
-    my ($pattern, $start) = @_;
-    my $len = length $pattern;
-    my $i = $start + 1; # skip '['
-    my $negate = '';
-    if (substr($pattern, $i, 1) eq '^') { $negate = '^'; $i++; }
-
-    my $body  = '';
-    my $first = 1;
-    while (1) {
-        die "PureLua::Pattern: unterminated character set\n" if $i >= $len;
-        my $c = substr($pattern, $i, 1);
-        if ($c eq ']' && !$first) { $i++; last; }
-        $first = 0;
-
-        if ($c eq '%') {
-            my $n = substr($pattern, $i + 1, 1);
-            if ($n eq 'd') { $body .= '\d'; $i += 2; next; }
-            die "PureLua::Pattern: unsupported pattern class '%$n' inside a set\n" if $n =~ /[A-Za-z]/;
-            $body .= quotemeta($n);
-            $i += 2;
-            next;
-        }
-        if ($c eq '\\' || $c eq ']') {
-            $body .= '\\' . $c;
-            $i++;
-            next;
-        }
-        $body .= $c; # literal char, or a bare '-' forming an a-z style range
-        $i++;
-    }
-    return ("[$negate$body]", $i - $start);
-}
-
-# Returns (start, end), both 1-based inclusive, or () if no match.
-sub find {
-    my ($s, $lua_pattern, $init) = @_;
-    $init = 1 unless defined $init;
-    my $start0 = $init > 0 ? $init - 1 : length($s) + $init;
-    $start0 = 0 if $start0 < 0;
-    return () if $start0 > length($s);
-
-    my $re  = _compile($lua_pattern);
-    my $sub = substr($s, $start0);
-    return () unless $sub =~ /($re)/;
-    return ( $start0 + $-[0] + 1, $start0 + $+[0] );
-}
-
-# Returns the whole matched substring, or undef. (No captures in this
-# subset, so match() and find()+substr() agree.)
-sub match {
-    my ($s, $lua_pattern, $init) = @_;
-    my @r = find($s, $lua_pattern, $init);
-    return undef unless @r;
-    return substr($s, $r[0] - 1, $r[1] - $r[0] + 1);
-}
-
-# Returns a 0-arg iterator sub yielding successive whole matches, then
-# undef once exhausted - the shape string.gmatch's Lua iterator needs.
-sub gmatch_iterator {
-    my ($s, $lua_pattern) = @_;
-    my $re  = _compile($lua_pattern);
-    my $len = length $s;
-    my $pos = 0;
-    return sub {
-        return undef if $pos > $len;
-        my $sub = substr($s, $pos);
-        return undef unless $sub =~ /($re)/;
-        my $abs_start = $pos + $-[0];
-        my $abs_end   = $pos + $+[0];
-        my $matched   = substr($s, $abs_start, $abs_end - $abs_start);
-        $pos = ($abs_end > $abs_start) ? $abs_end : $abs_end + 1;
-        return $matched;
-    };
-}
-
-# $repl is either a plain string (literal replacement) or a coderef
-# taking the matched text and returning a replacement string or undef
-# (undef keeps the original match - the caller is responsible for
-# mapping Lua's "false or nil keeps the match" rule onto that before
-# calling in, so this module stays free of Lua-value-specific logic).
+# $repl is either a template string or a coderef. The coderef receives
+# the captures (the whole match if there are none), or with $first_only
+# just the first of them (Lua's table lookup reads no others), and
+# returns the replacement text or undef to keep the original match.
 # Returns (new_string, substitution_count).
 sub gsub {
-    my ($s, $lua_pattern, $repl, $max_n) = @_;
-    my $re    = _compile($lua_pattern);
-    my $len   = length $s;
-    my $out   = '';
-    my $pos   = 0;
-    my $count = 0;
+    my ($s, $p, $repl, $max_n, $first_only) = @_;
+    my $len = length $s;
+    $max_n = defined $max_n ? int $max_n : $len + 1;
+    my $anchor = substr($p, 0, 1) eq '^';
+    my $ms     = _new_state($s, $anchor ? substr($p, 1) : $p);
+    my ($src, $count, $out) = (0, 0, '');
 
-    while ($pos <= $len) {
-        last if defined $max_n && $count >= $max_n;
-        my $sub = substr($s, $pos);
-        last unless $sub =~ /($re)/;
-        my $abs_start = $pos + $-[0];
-        my $abs_end   = $pos + $+[0];
-
-        $out .= substr($s, $pos, $abs_start - $pos);
-        my $matched     = substr($s, $abs_start, $abs_end - $abs_start);
-        my $replacement = ref($repl) eq 'CODE' ? $repl->($matched) : $repl;
-        $out .= defined($replacement) ? $replacement : $matched;
-        $count++;
-
-        if ($abs_end > $abs_start) {
-            $pos = $abs_end;
+    while ($count < $max_n) {
+        _reset($ms);
+        my $e = _match($ms, $src, 0);
+        if (defined $e) {
+            $count++;
+            if (ref $repl eq 'CODE') {
+                my @args = $first_only ? (_one_capture($ms, 0, $src, $e)) : _captures($ms, $src, $e, 1);
+                my $r = $repl->(@args);
+                $out .= defined $r ? $r : substr($s, $src, $e - $src);
+            }
+            else {
+                $out .= _expand_template($ms, $repl, $src, $e);
+            }
+        }
+        if (defined $e && $e > $src) {
+            $src = $e;
+        }
+        elsif ($src < $len) {
+            $out .= substr($s, $src++, 1);
         }
         else {
-            $out .= substr($s, $abs_end, 1) if $abs_end < $len;
-            $pos = $abs_end + 1;
+            last;
         }
+        last if $anchor;
     }
-    $out .= substr($s, $pos) if $pos <= $len;
+    $out .= substr($s, $src);
     return ($out, $count);
 }
 
@@ -1241,34 +2107,102 @@ package PureLua::Stdlib;
 use strict;
 use warnings;
 
+use Scalar::Util ();
+use POSIX ();
 
-# Installs exactly the stdlib surface the design doc's grep of the real
-# device scripts found (.notes/2026-11-16-pure-perl-lua-engine-design.md):
-# math.random/randomseed/floor/modf, os.time, string.char/sub/format/
-# gsub/rep/match/find/gmatch, table.insert, pairs, tonumber, tostring,
-# bit.band/bor/bxor/lshift/rshift/bnot. Nothing beyond that list -
-# `require "cjson"` is deliberately NOT here (see progress notes: the
-# project's own cjson.lua shim uses string method-call syntax and
-# pattern features - anchors, %c, ?-quantifiers - well outside this
-# engine's documented scope, so wiring it up is deferred until actually
-# needed, not pre-built speculatively).
+
+# Installs the stdlib surface the device scripts use: math.random/
+# randomseed/floor/ceil/modf/fmod, os.time, string.char/sub/format/gsub/
+# rep/reverse/byte/match/find/gmatch/len/upper/lower, table.insert/
+# remove/concat, pairs, ipairs, pcall, assert, tonumber, tostring, type,
+# bit.band/bor/bxor/lshift/rshift/bnot, and require for 'cjson' and 'bit'. Each function follows LuaJIT 2.1's semantics,
+# including its argument coercion and its errors; any other library
+# function is absent, so calling it fails loudly. t/engine_fuzz.t
+# checks the behavior against luajit.
+
+my $MAX_STR = 0x7fffff00; # LuaJIT's LJ_MAX_STR
+
+sub _bad_arg {
+    my ($argn, $fname, $msg) = @_;
+    die "bad argument #$argn to '$fname' ($msg)\n";
+}
+
+sub _got {
+    my ($eval, $args, $i) = @_;
+    return $i > $#$args ? 'no value' : $eval->_typename($args->[$i]);
+}
+
+# Numbers, and strings that convert to one; anything else is an error.
+sub _check_num {
+    my ($eval, $args, $i, $fname) = @_;
+    my $v = $args->[$i];
+    if (defined $v) {
+        return $v unless ref $v;
+        if (ref($v) eq 'PureLua::Str') {
+            my $n = PureLua::Number::scan($$v);
+            return $n if defined $n;
+        }
+    }
+    _bad_arg($i + 1, $fname, 'number expected, got ' . _got($eval, $args, $i));
+}
+
+sub _check_int { return PureLua::Number::to_int32(_check_num(@_)) }
+
+sub _opt_int {
+    my ($eval, $args, $i, $fname, $default) = @_;
+    return defined $args->[$i] ? _check_int($eval, $args, $i, $fname) : $default;
+}
+
+# Strings, and numbers converted to their tostring() text.
+sub _check_str {
+    my ($eval, $args, $i, $fname) = @_;
+    my $v = $args->[$i];
+    return $$v if ref($v) eq 'PureLua::Str';
+    return PureLua::Number::to_string($v) if defined($v) && !ref($v);
+    _bad_arg($i + 1, $fname, 'string expected, got ' . _got($eval, $args, $i));
+}
+
+sub _check_any {
+    my ($args, $i, $fname) = @_;
+    _bad_arg($i + 1, $fname, 'value expected') if $i > $#$args;
+}
 
 sub install {
     my ($class, $eval) = @_;
     my $g = $eval->{globals};
 
-    $g->set(PureLua::Table::wrap_str('tonumber'), sub {
-        my ($v, $base) = @_;
-        return $eval->_tonumber($v) unless defined $base;
-        return _tonumber_base($eval, $eval->str_value($v), int($eval->_tonumber($base)));
+    $g->set(PureLua::Table::wrap_str('tonumber'), sub { return _tonumber($eval, [@_]); });
+    $g->set(PureLua::Table::wrap_str('tostring'), sub {
+        _check_any(\@_, 0, 'tostring');
+        return $eval->lua_str($eval->_tostring($_[0]));
     });
-    $g->set(PureLua::Table::wrap_str('tostring'), sub { my ($v) = @_; return $eval->lua_str($eval->_tostring($v)); });
-    $g->set(PureLua::Table::wrap_str('type'),     sub { my ($v) = @_; return $eval->lua_str($eval->_typename($v)); });
+    $g->set(PureLua::Table::wrap_str('type'), sub {
+        _check_any(\@_, 0, 'type');
+        return $eval->lua_str($eval->_typename($_[0]));
+    });
     $g->set(PureLua::Table::wrap_str('print'),    sub { return; }); # debug output only; not consumed by anything downstream.
     $g->set(PureLua::Table::wrap_str('pairs'),    sub { my ($t) = @_; return _pairs($t); });
     $g->set(PureLua::Table::wrap_str('require'),  sub { my ($name) = @_; return _require($eval, $name); });
+    $g->set(PureLua::Table::wrap_str('ipairs'), sub {
+        my $args = [@_];
+        _bad_arg(1, 'ipairs', 'table expected, got ' . _got($eval, $args, 0)) unless ref($args->[0]) eq 'PureLua::Table';
+        my $iter = sub {
+            my ($t, $i) = @_;
+            my $v = $t->get($i + 1);
+            return defined $v ? ($i + 1, $v) : ();
+        };
+        return ( $iter, $args->[0], 0 );
+    });
+    $g->set(PureLua::Table::wrap_str('assert'), sub {
+        my $args = [@_];
+        _check_any($args, 0, 'assert');
+        return @$args if PureLua::Eval::_is_truthy($args->[0]);
+        die "assertion failed!\n" if @$args < 2;
+        die $eval->_tostring($args->[1]) . "\n";
+    });
     $g->set(PureLua::Table::wrap_str('pcall'),    sub {
         my ($fn, @args) = @_;
+        _check_any(\@_, 0, 'pcall');
         my @r = eval { $eval->_call_value($fn, \@args) };
         if (my $err = $@) {
             $err =~ s/\n\z//;
@@ -1281,7 +2215,7 @@ sub install {
     $g->set(PureLua::Table::wrap_str('os'),     _build_os());
     $g->set(PureLua::Table::wrap_str('bit'),    _build_bit($eval));
     $g->set(PureLua::Table::wrap_str('string'), _build_string($eval));
-    $g->set(PureLua::Table::wrap_str('table'),  _build_table());
+    $g->set(PureLua::Table::wrap_str('table'),  _build_table($eval));
 
     return;
 }
@@ -1305,29 +2239,58 @@ sub _cjson_module {
     return $m;
 }
 
-# Lua's tonumber(s, base): the real device script relies on this to
-# parse hex byte pairs (tonumber(doublebytestr, 16)) - a plain-decimal
-# parse happened to give the right answer for digit-only pairs ("02")
-# but silently returned nil for actual hex letters ("aa"), which emptied
-# that table slot entirely (nil assignment deletes a key). Found by
-# cross-checking the real device script's dataToJson against luajit.
-sub _tonumber_base {
-    my ($eval, $s, $base) = @_;
-    return undef unless defined $s;
-    $s =~ s/\A\s+|\s+\z//g;
-    return undef unless length $s;
-    my $neg = $s =~ s/\A-//;
-    $s =~ s/\A\+//;
-    return undef unless length $s;
-    my $n = 0;
-    for my $c (split //, lc $s) {
-        my $d = $c =~ /[0-9]/ ? ord($c) - ord('0')
-              : $c =~ /[a-z]/ ? ord($c) - ord('a') + 10
-              : return undef;
-        return undef if $d >= $base;
-        $n = $n * $base + $d;
+# tonumber(v [, base]). Base 10 (the default) is Lua's full number
+# syntax; any other base is LuaJIT's strtoul()-based parse. The real
+# device script relies on the latter for hex byte pairs
+# (tonumber(doublebytestr, 16)).
+sub _tonumber {
+    my ($eval, $args) = @_;
+    my $base = _opt_int($eval, $args, 1, 'tonumber', 10);
+    if ($base == 10) {
+        _check_any($args, 0, 'tonumber');
+        return $eval->_tonumber($args->[0]);
     }
-    return $neg ? -$n : $n;
+    _bad_arg(2, 'tonumber', 'base out of range') if $base < 2 || $base > 36;
+    return _strtoul_number(_check_str($eval, $args, 0, 'tonumber'), $base);
+}
+
+# LuaJIT's tonumber(s, base): optional whitespace and one sign, then
+# strtoul(), which accepts a 0x prefix for base 16 and (glibc 2.38+) 0b
+# for base 2, and saturates at 2^64-1; only whitespace may follow. The C
+# string ends at the first NUL byte.
+sub _strtoul_number {
+    my ($s, $base) = @_;
+    $s =~ s/\0.*//s;
+    $s =~ /\A[ \t\n\x0b\f\r]*([+-]?)(.*)\z/s or return undef;
+    my ($sign, $rest) = ($1, $2);
+    return undef unless $rest =~ /\A[0-9A-Za-z]/;
+    $rest =~ s/\A0[xX](?=[0-9A-Fa-f])// if $base == 16;
+    $rest =~ s/\A0[bB](?=[01])//         if $base == 2;
+
+    my @digits;
+    for my $c (split //, $rest) {
+        my $d = $c =~ /[0-9]/ ? ord($c) - 48 : $c =~ /[A-Za-z]/ ? ord(lc $c) - 87 : 99;
+        last if $d >= $base;
+        push @digits, $d;
+    }
+    return undef unless @digits;
+    return undef unless substr($rest, scalar @digits) =~ /\A[ \t\n\x0b\f\r]*\z/;
+
+    my $n;
+    if (@digits * log($base) / log(2) < 52) {
+        $n = 0;
+        $n = $n * $base + $_ for @digits;
+    }
+    else {
+        require Math::BigInt;
+        my $big = Math::BigInt->new(0);
+        $big->bmul($base)->badd($_) for @digits;
+        my $max = Math::BigInt->new('18446744073709551615');
+        $big = $max if $big->bcmp($max) > 0;
+        $n = 0 + $big->bstr;
+    }
+    $n = PureLua::Number::num($n);
+    return $sign eq '-' ? PureLua::Number::unm($n) : $n;
 }
 
 sub _pairs {
@@ -1346,32 +2309,34 @@ sub _pairs {
 sub _build_math {
     my ($eval) = @_;
     my $math = PureLua::Table->new;
-    $math->set(PureLua::Table::wrap_str('floor'), sub { my ($x) = @_; return $eval->_lua_floor($eval->_tonumber($x)); });
-    $math->set(PureLua::Table::wrap_str('modf'), sub {
-        my ($x) = @_;
-        my $n  = $eval->_tonumber($x);
-        my $ip = int($n); # Perl's int() truncates toward zero, same as C's modf.
-        return ( $ip, $n - $ip );
+    $math->set(PureLua::Table::wrap_str('floor'), sub {
+        return PureLua::Number::floor(_check_num($eval, [@_], 0, 'floor'));
     });
-    $math->set(PureLua::Table::wrap_str('random'), sub {
-        my @a = @_;
-        return rand() if @a == 0;
-        if (@a == 1) {
-            my $m = int($eval->_tonumber($a[0]));
-            return 1 + int(rand($m));
-        }
-        my ($m, $n) = ( int($eval->_tonumber($a[0])), int($eval->_tonumber($a[1])) );
-        return $m + int(rand($n - $m + 1));
+    $math->set(PureLua::Table::wrap_str('ceil'), sub {
+        return PureLua::Number::num(POSIX::ceil(_check_num($eval, [@_], 0, 'ceil')));
+    });
+    $math->set(PureLua::Table::wrap_str('modf'), sub {
+        my ($frac, $int) = POSIX::modf(_check_num($eval, [@_], 0, 'modf'));
+        return ( PureLua::Number::num($int), PureLua::Number::num($frac) );
     });
     $math->set(PureLua::Table::wrap_str('fmod'), sub {
-        my ($a, $b) = @_;
-        $a = $eval->_tonumber($a);
-        $b = $eval->_tonumber($b);
-        return $a - int($a / $b) * $b; # C fmod semantics: remainder keeps the dividend's sign.
+        my $args = [@_];
+        my $x = _check_num($eval, $args, 0, 'fmod');
+        my $y = _check_num($eval, $args, 1, 'fmod');
+        return PureLua::Number::num(POSIX::fmod($x, $y));
+    });
+    # The generator differs from LuaJIT's; the scaling of the result matches.
+    $math->set(PureLua::Table::wrap_str('random'), sub {
+        my $args = [@_];
+        my $r = rand();
+        return $r unless @$args;
+        my $m = _check_num($eval, $args, 0, 'random');
+        return PureLua::Number::floor($r * $m) + 1 if @$args == 1;
+        my $n = _check_num($eval, $args, 1, 'random');
+        return PureLua::Number::floor($r * ($n - $m + 1)) + $m;
     });
     $math->set(PureLua::Table::wrap_str('randomseed'), sub {
-        my ($x) = @_;
-        srand(defined $x ? $eval->_tonumber($x) : time());
+        srand(_check_num($eval, [@_], 0, 'randomseed'));
         return;
     });
     return $math;
@@ -1383,99 +2348,160 @@ sub _build_os {
     return $os;
 }
 
-# Real LuaJIT's bit library errors loudly on a non-number argument
-# ("bad argument #N to 'bor' (number expected, got nil)") rather than
-# silently treating it as 0 - matching that strictness turns a script
-# bug (or a wrong BASE_CONTROL probe) into the same loud failure real
-# Lua would give, instead of a quietly-different "succeeded" result.
-# Delegates numeric coercion to $eval->_tonumber rather than its own
-# regex+int() so a hex-string value ("0x2010") is parsed via hex(), not
-# silently truncated to 0 by Perl's own "+0"/int() (which don't
-# understand a "0x" prefix) - the same class of bug _tonumber itself
-# had until the wider corpus sweep caught it.
-sub _u32 {
-    my ($eval, $x) = @_;
-    my $n = $eval->_tonumber($x);
-    die "bad argument to bit operation (number expected, got " . $eval->_typename($x) . ")\n"
-        unless defined $n;
-    return int($n) & 0xFFFFFFFF;
-}
-sub _s32 { my ($x) = @_; return ( $x >= 0x80000000 ) ? $x - 4_294_967_296 : $x; }
-
+# LuaJIT's bit library: every operand goes through bit.tobit (numeric
+# strings included, anything else an error), results are signed 32-bit.
 sub _build_bit {
     my ($eval) = @_;
     my $bit = PureLua::Table->new;
-    $bit->set(PureLua::Table::wrap_str('band'), sub { my $r = 0xFFFFFFFF; $r &= _u32($eval, $_) for @_; return _s32($r); });
-    $bit->set(PureLua::Table::wrap_str('bor'),  sub { my $r = 0;          $r |= _u32($eval, $_) for @_; return _s32($r); });
-    $bit->set(PureLua::Table::wrap_str('bxor'), sub { my $r = 0;          $r ^= _u32($eval, $_) for @_; return _s32($r); });
-    $bit->set(PureLua::Table::wrap_str('bnot'), sub { my ($x) = @_; return _s32( ( ~_u32($eval, $x) ) & 0xFFFFFFFF ); });
+    my $u32 = sub {
+        my ($args, $i, $fname) = @_;
+        return PureLua::Number::tobit(_check_num($eval, $args, $i, $fname)) & 0xFFFFFFFF;
+    };
+    my $s32 = sub { my ($x) = @_; return $x >= 0x80000000 ? $x - 4_294_967_296 : $x; };
+    my $fold = sub {
+        my ($fname, $op) = @_;
+        return sub {
+            my $args = [@_];
+            my $r = $u32->($args, 0, $fname);
+            $r = $op->($r, $u32->($args, $_, $fname)) for 1 .. $#$args;
+            return $s32->($r);
+        };
+    };
+    $bit->set(PureLua::Table::wrap_str('band'), $fold->('band', sub { $_[0] & $_[1] }));
+    $bit->set(PureLua::Table::wrap_str('bor'),  $fold->('bor',  sub { $_[0] | $_[1] }));
+    $bit->set(PureLua::Table::wrap_str('bxor'), $fold->('bxor', sub { $_[0] ^ $_[1] }));
+    $bit->set(PureLua::Table::wrap_str('bnot'), sub { return $s32->( ~$u32->([@_], 0, 'bnot') & 0xFFFFFFFF ); });
     $bit->set(PureLua::Table::wrap_str('lshift'), sub {
-        my ($x, $n) = @_;
-        return _s32( ( _u32($eval, $x) << ( _u32($eval, $n) & 31 ) ) & 0xFFFFFFFF );
+        my $args = [@_];
+        my $x = $u32->($args, 0, 'lshift');
+        return $s32->( ( $x << ( $u32->($args, 1, 'lshift') & 31 ) ) & 0xFFFFFFFF );
     });
     $bit->set(PureLua::Table::wrap_str('rshift'), sub {
-        my ($x, $n) = @_;
-        return _s32( ( _u32($eval, $x) >> ( _u32($eval, $n) & 31 ) ) & 0xFFFFFFFF );
+        my $args = [@_];
+        my $x = $u32->($args, 0, 'rshift');
+        return $s32->( $x >> ( $u32->($args, 1, 'rshift') & 31 ) );
     });
     return $bit;
 }
 
-sub _str_sub {
-    my ($s, $i, $j) = @_;
-    my $len = length $s;
-    $i = defined $i ? int($i) : 1;
-    $j = defined $j ? int($j) : -1;
+# Lua's string positions: negative counts from the end, then clamped.
+sub _str_range {
+    my ($len, $i, $j) = @_;
     $i = $len + $i + 1 if $i < 0;
     $j = $len + $j + 1 if $j < 0;
     $i = 1 if $i < 1;
     $j = $len if $j > $len;
-    return '' if $i > $j;
-    return substr($s, $i - 1, $j - $i + 1);
+    return ($i, $j);
 }
 
-# Lua's %q: wraps a string in double quotes, escaping the characters
-# that would otherwise break re-reading it back as a Lua literal.
-sub _format_q {
-    my ($v) = @_;
-    return 'nil' unless defined $v;
-    my $s = ref($v) eq 'PureLua::Str' ? $$v : $v;
-    $s =~ s/([\\"])/\\$1/g;
-    $s =~ s/\n/\\\n/g;
-    $s =~ s/\r/\\r/g;
-    $s =~ s/\0/\\0/g;
-    return '"' . $s . '"';
+# LuaJIT's %q: '"', '\' and newline get a backslash; other control
+# characters become decimal escapes, three digits wide when a digit follows.
+sub _quote {
+    my ($s) = @_;
+    my $out = '"';
+    my $len = length $s;
+    for my $i (0 .. $len - 1) {
+        my $c = substr($s, $i, 1);
+        my $o = ord $c;
+        if ($c eq '"' || $c eq '\\' || $c eq "\n") {
+            $out .= "\\$c";
+        }
+        elsif ($o < 32 || $o == 127) {
+            my $next_is_digit = $i + 1 < $len && substr($s, $i + 1, 1) =~ /[0-9]/;
+            $out .= $next_is_digit ? sprintf('\\%03d', $o) : "\\$o";
+        }
+        else {
+            $out .= $c;
+        }
+    }
+    return $out . '"';
 }
 
-# Narrow: handles whatever conversion letter is asked for by handing a
-# single directive straight to Perl's own sprintf (close enough to
-# Lua's for %d/%s/%x/%02x etc.), except %q which Lua defines specially.
+sub _pad {
+    my ($s, $width, $flags) = @_;
+    my $fill = ' ' x ($width > length $s ? $width - length $s : 0);
+    return index($flags, '-') >= 0 ? $s . $fill : $fill . $s;
+}
+
+# printf for inf and nan, spelled and signed the way LuaJIT does.
+sub _format_nonfinite {
+    my ($n, $flags, $width, $conv) = @_;
+    my ($word, $prefix);
+    if (PureLua::Number::is_nan($n)) {
+        $word   = 'nan';
+        $prefix = index($flags, ' ') >= 0 ? ' ' : '';
+    }
+    else {
+        $word   = 'inf';
+        $prefix = $n < 0 ? '-' : index($flags, '+') >= 0 ? '+' : index($flags, ' ') >= 0 ? ' ' : '';
+    }
+    $word = uc $word if $conv =~ /[A-Z]/;
+    return _pad($prefix . $word, $width || 0, $flags);
+}
+
+# LuaJIT's string.format: flags, at most two digits each of width and
+# precision, and only the conversions it knows.
 sub _format {
-    my ($fmt, $args) = @_;
-    $fmt = $$fmt if ref($fmt) eq 'PureLua::Str';
+    my ($eval, $args) = @_;
+    my $fmt = _check_str($eval, $args, 0, 'format');
     my $out = '';
-    my $ai  = 0;
-    my $i   = 0;
+    my $ai  = 1;
     my $len = length $fmt;
+    my $i   = 0;
 
     while ($i < $len) {
         my $c = substr($fmt, $i, 1);
         if ($c ne '%') { $out .= $c; $i++; next; }
         if (substr($fmt, $i + 1, 1) eq '%') { $out .= '%'; $i += 2; next; }
 
-        my $rest = substr($fmt, $i);
-        $rest =~ /\A%([-+0 #]*)(\d*)(\.\d+)?([a-zA-Z])/
-            or die "PureLua::Stdlib: malformed format directive in '$fmt' at position $i\n";
-        my $directive = $&;
-        my $conv       = $4;
-        $i += length($directive);
-        my $arg = $args->[ $ai++ ];
+        my $start = $i++;
+        my $flags = '';
+        $flags .= substr($fmt, $i++, 1) while $i < $len && substr($fmt, $i, 1) =~ /[-+ #0]/;
+        my $width = '';
+        $width .= substr($fmt, $i++, 1) while length($width) < 2 && $i < $len && substr($fmt, $i, 1) =~ /[0-9]/;
+        my $prec;
+        if ($i < $len && substr($fmt, $i, 1) eq '.') {
+            $i++;
+            $prec = '';
+            $prec .= substr($fmt, $i++, 1) while length($prec) < 2 && $i < $len && substr($fmt, $i, 1) =~ /[0-9]/;
+        }
+        my $conv = $i < $len ? substr($fmt, $i++, 1) : '';
+        my $spec = substr($fmt, $start, $i - $start);
+        die "invalid option '$spec' to 'format'\n" unless $conv ne '' && index('diouxXaAeEfFgGcsqp', $conv) >= 0;
 
-        if ($conv eq 'q') {
-            $out .= _format_q($arg);
+        my $argi = $ai++;
+        _check_any($args, $argi, 'format');
+        my $printf = '%' . $flags . $width . (defined $prec ? ".$prec" : '');
+
+        if ($conv eq 'd' || $conv eq 'i') {
+            $out .= sprintf "${printf}d", PureLua::Number::to_int64(_check_num($eval, $args, $argi, 'format'));
+        }
+        elsif ($conv =~ /[ouxX]/) {
+            $out .= sprintf "$printf$conv", PureLua::Number::to_uint64(_check_num($eval, $args, $argi, 'format'));
+        }
+        elsif ($conv =~ /[aAeEfFgG]/) {
+            my $n = _check_num($eval, $args, $argi, 'format');
+            $out .= PureLua::Number::is_nan($n) || abs($n) == PureLua::Number::INF
+                ? _format_nonfinite($n, $flags, $width, $conv)
+                : sprintf("$printf$conv", $n);
+        }
+        elsif ($conv eq 'c') {
+            my $code = PureLua::Number::to_int32(_check_num($eval, $args, $argi, 'format')) & 0xFF;
+            $out .= _pad(chr $code, $width || 0, $flags);
+        }
+        elsif ($conv eq 's') {
+            my $s = $eval->_tostring($args->[$argi]);
+            $s = substr($s, 0, $prec) if defined $prec && $prec ne '' && length($s) > $prec;
+            $s = '' if defined $prec && $prec eq '';
+            $out .= _pad($s, $width || 0, $flags);
+        }
+        elsif ($conv eq 'q') {
+            $out .= _quote($eval->_tostring($args->[$argi]));
         }
         else {
-            $arg = $$arg if ref($arg) eq 'PureLua::Str';
-            $out .= sprintf($directive, $arg);
+            my $v = $args->[$argi];
+            my $ptr = ref($v) && ref($v) ne 'PureLua::Boolean' ? sprintf('%#x', Scalar::Util::refaddr($v)) : 'NULL';
+            $out .= _pad($ptr, $width || 0, $flags);
         }
     }
     return $out;
@@ -1485,77 +2511,172 @@ sub _build_string {
     my ($eval) = @_;
     my $str = PureLua::Table->new;
 
-    my $sv = sub { return $eval->str_value( $_[0] ); }; # unwrap a Lua string arg to plain Perl text
-
-    $str->set(PureLua::Table::wrap_str('char'),    sub { return $eval->lua_str( join( '', map { chr(int($_)) } @_ ) ); });
-    $str->set(PureLua::Table::wrap_str('sub'),     sub { my ($s, $i, $j) = @_; return $eval->lua_str( _str_sub($sv->($s), $i, $j) ); });
+    $str->set(PureLua::Table::wrap_str('char'), sub {
+        my $args = [@_];
+        my $out  = '';
+        for my $i (0 .. $#$args) {
+            my $code = _check_int($eval, $args, $i, 'char');
+            _bad_arg($i + 1, 'char', 'invalid value') if $code < 0 || $code > 255;
+            $out .= chr $code;
+        }
+        return $eval->lua_str($out);
+    });
+    $str->set(PureLua::Table::wrap_str('sub'), sub {
+        my $args = [@_];
+        my $s = _check_str($eval, $args, 0, 'sub');
+        my ($i, $j) = _str_range(length $s, _check_int($eval, $args, 1, 'sub'), _opt_int($eval, $args, 2, 'sub', -1));
+        return $eval->lua_str( $i > $j ? '' : substr($s, $i - 1, $j - $i + 1) );
+    });
     $str->set(PureLua::Table::wrap_str('rep'), sub {
-        my ($s, $n) = @_;
-        $s = $sv->($s);
-        $n = int($n);
-        return $eval->lua_str( $n > 0 ? ( $s x $n ) : '' );
+        my $args = [@_];
+        my $s   = _check_str($eval, $args, 0, 'rep');
+        my $n   = _check_int($eval, $args, 1, 'rep');
+        my $sep = defined $args->[2] ? _check_str($eval, $args, 2, 'rep') : '';
+        return $eval->lua_str('') if $n <= 0;
+        die "string length overflow\n" if length($s) * $n + length($sep) * ($n - 1) > $MAX_STR;
+        return $eval->lua_str( length $sep ? join($sep, ($s) x $n) : $s x $n );
     });
-    $str->set(PureLua::Table::wrap_str('reverse'), sub { my ($s) = @_; return $eval->lua_str( scalar reverse $sv->($s) ); });
-    $str->set(PureLua::Table::wrap_str('format'),  sub { my ($fmt, @args) = @_; return $eval->lua_str( _format($fmt, \@args) ); });
+    $str->set(PureLua::Table::wrap_str('reverse'), sub {
+        return $eval->lua_str( scalar reverse _check_str($eval, [@_], 0, 'reverse') );
+    });
+    $str->set(PureLua::Table::wrap_str('len'), sub {
+        return length _check_str($eval, [@_], 0, 'len');
+    });
+    $str->set(PureLua::Table::wrap_str('upper'), sub {
+        (my $s = _check_str($eval, [@_], 0, 'upper')) =~ tr/a-z/A-Z/;
+        return $eval->lua_str($s);
+    });
+    $str->set(PureLua::Table::wrap_str('lower'), sub {
+        (my $s = _check_str($eval, [@_], 0, 'lower')) =~ tr/A-Z/a-z/;
+        return $eval->lua_str($s);
+    });
+    $str->set(PureLua::Table::wrap_str('format'), sub { return $eval->lua_str( _format($eval, [@_]) ); });
     $str->set(PureLua::Table::wrap_str('byte'), sub {
-        my ($s, $i, $j) = @_;
-        $s = $sv->($s);
-        $i = defined $i ? int($i) : 1;
-        $j = defined $j ? int($j) : $i;
-        my $len = length $s;
-        $i = $len + $i + 1 if $i < 0;
-        $j = $len + $j + 1 if $j < 0;
-        $i = 1 if $i < 1;
-        $j = $len if $j > $len;
-        return () if $i > $j;
-        return map { ord( substr($s, $_ - 1, 1) ) } $i .. $j;
+        my $args = [@_];
+        my $s = _check_str($eval, $args, 0, 'byte');
+        my $i = _opt_int($eval, $args, 1, 'byte', 1);
+        my ($from, $to) = _str_range(length $s, $i, _opt_int($eval, $args, 2, 'byte', $i));
+        return () if $from > $to;
+        return map { ord( substr($s, $_ - 1, 1) ) } $from .. $to;
     });
+
+    # PureLua::Pattern marks position captures as references to a number.
+    my $capture_value = sub { return ref $_[0] ? ${ $_[0] } : $eval->lua_str($_[0]); };
+    my $replacement_text = sub {
+        my ($v) = @_;
+        return undef unless PureLua::Eval::_is_truthy($v);
+        return $$v if ref($v) eq 'PureLua::Str';
+        return $eval->_tostring($v) unless ref $v;
+        die "invalid replacement value (a " . $eval->_typename($v) . ")\n";
+    };
 
     $str->set(PureLua::Table::wrap_str('find'), sub {
-        my ($s, $p, $init) = @_;
-        return PureLua::Pattern::find($sv->($s), $sv->($p), $init);
+        my $args = [@_];
+        my ($start, $end, @caps) = PureLua::Pattern::find(
+            _check_str($eval, $args, 0, 'find'), _check_str($eval, $args, 1, 'find'),
+            _opt_int($eval, $args, 2, 'find', 1), PureLua::Eval::_is_truthy($args->[3]));
+        return undef unless defined $start;
+        return ( $start, $end, map { $capture_value->($_) } @caps );
     });
     $str->set(PureLua::Table::wrap_str('match'), sub {
-        my ($s, $p, $init) = @_;
-        my $m = PureLua::Pattern::match($sv->($s), $sv->($p), $init);
-        return defined $m ? $eval->lua_str($m) : ();
+        my $args = [@_];
+        my @caps = PureLua::Pattern::match(
+            _check_str($eval, $args, 0, 'match'), _check_str($eval, $args, 1, 'match'),
+            _opt_int($eval, $args, 2, 'match', 1));
+        return undef unless @caps;
+        return map { $capture_value->($_) } @caps;
     });
     $str->set(PureLua::Table::wrap_str('gmatch'), sub {
-        my ($s, $p) = @_;
-        my $it = PureLua::Pattern::gmatch_iterator($sv->($s), $sv->($p));
-        return sub { my $m = $it->(); return defined $m ? $eval->lua_str($m) : (); };
+        my $args = [@_];
+        my $it = PureLua::Pattern::gmatch_iterator(_check_str($eval, $args, 0, 'gmatch'), _check_str($eval, $args, 1, 'gmatch'));
+        return sub { return map { $capture_value->($_) } $it->(); };
     });
     $str->set(PureLua::Table::wrap_str('gsub'), sub {
-        my ($s, $p, $repl, $n) = @_;
-        my $perl_repl = ( ref($repl) eq 'PureLua::Function' || ref($repl) eq 'CODE' )
-            ? sub {
-                my ($matched) = @_;
-                my @r  = $eval->_call_value($repl, [ $eval->lua_str($matched) ]);
-                my $rv = $r[0];
-                return PureLua::Eval::_is_truthy($rv) ? $eval->_tostring($rv) : undef;
-            }
-            : $sv->($repl);
-        my ($out, $count) = PureLua::Pattern::gsub($sv->($s), $sv->($p), $perl_repl, $n);
+        my $args = [@_];
+        my $src  = _check_str($eval, $args, 0, 'gsub');
+        my $pat  = _check_str($eval, $args, 1, 'gsub');
+        my $repl = $args->[2];
+        my ($perl_repl, $first_only);
+        if (ref($repl) eq 'PureLua::Str' || (defined($repl) && !ref($repl))) {
+            $perl_repl = _check_str($eval, $args, 2, 'gsub');
+        }
+        elsif (ref($repl) eq 'PureLua::Table') {
+            $first_only = 1;
+            $perl_repl  = sub { return $replacement_text->( $repl->get( $capture_value->($_[0]) ) ); };
+        }
+        elsif (ref($repl) eq 'PureLua::Function' || ref($repl) eq 'CODE') {
+            $perl_repl = sub {
+                my @r = $eval->_call_value($repl, [ map { $capture_value->($_) } @_ ]);
+                return $replacement_text->($r[0]);
+            };
+        }
+        else {
+            _bad_arg(3, 'gsub', 'string/function/table expected');
+        }
+        my ($out, $count) = PureLua::Pattern::gsub(
+            $src, $pat, $perl_repl, _opt_int($eval, $args, 3, 'gsub', undef), $first_only);
         return ( $eval->lua_str($out), $count );
     });
     return $str;
 }
 
 sub _build_table {
+    my ($eval) = @_;
     my $table = PureLua::Table->new;
     $table->set(PureLua::Table::wrap_str('insert'), sub {
-        my ($t, @rest) = @_;
-        if (@rest == 1) {
-            $t->set($t->lua_length + 1, $rest[0]);
-        }
-        else {
-            my ($pos, $val) = @rest;
-            for (my $i = $t->lua_length; $i >= $pos; $i--) {
-                $t->set($i + 1, $t->get($i));
+        my $args = [@_];
+        my $t = $args->[0];
+        _bad_arg(1, 'insert', 'table expected, got ' . _got($eval, $args, 0)) unless ref($t) eq 'PureLua::Table';
+        my $i = $t->lua_length + 1;
+        if (@$args == 3) {
+            my $pos = _check_int($eval, $args, 1, 'insert');
+            for (; $i > $pos; $i--) {
+                $t->set($i, $t->get($i - 1));
             }
-            $t->set($pos, $val);
+            $i = $pos;
         }
+        elsif (@$args != 2) {
+            die "wrong number of arguments to 'insert'\n";
+        }
+        $t->set($i, $args->[-1]);
         return;
+    });
+    $table->set(PureLua::Table::wrap_str('remove'), sub {
+        my $args = [@_];
+        my $t = $args->[0];
+        _bad_arg(1, 'remove', 'table expected, got ' . _got($eval, $args, 0)) unless ref($t) eq 'PureLua::Table';
+        my $len = $t->lua_length;
+        if (!defined $args->[1]) {
+            return if $len == 0;
+            my $old = $t->get($len);
+            $t->set($len, undef);
+            return $old;
+        }
+        # LuaJIT range-checks the position as given but indexes with it truncated.
+        my $pos = _check_num($eval, $args, 1, 'remove');
+        return unless $pos >= 1 && $pos <= $len;
+        my $old = $t->get(int $pos);
+        for (my $i = $pos + 1; $i <= $len; $i++) {
+            $t->set(int($i - 1), $t->get(int $i));
+        }
+        $t->set($len, undef);
+        return $old;
+    });
+    $table->set(PureLua::Table::wrap_str('concat'), sub {
+        my $args = [@_];
+        my $t = $args->[0];
+        _bad_arg(1, 'concat', 'table expected, got ' . _got($eval, $args, 0)) unless ref($t) eq 'PureLua::Table';
+        my $sep   = defined $args->[1] ? _check_str($eval, $args, 1, 'concat') : '';
+        my $first = _opt_int($eval, $args, 2, 'concat', 1);
+        my $last  = defined $args->[3] ? _check_int($eval, $args, 3, 'concat') : $t->lua_length;
+        my @parts;
+        for my $i ($first .. $last) {
+            my $v = $t->get($i);
+            die 'invalid value (' . $eval->_typename($v) . ") at index $i in table for 'concat'\n"
+                unless defined $v && (!ref $v || ref($v) eq 'PureLua::Str');
+            push @parts, ref $v ? $$v : PureLua::Number::to_string($v);
+        }
+        return $eval->lua_str(join $sep, @parts);
     });
     return $table;
 }
@@ -1566,6 +2687,8 @@ package PureLua::Eval;
 
 use strict;
 use warnings;
+
+use Scalar::Util ();
 
 
 # Lua's truthiness excludes only nil and false - 0 and "" are truthy, so
@@ -1805,14 +2928,13 @@ sub _exec_fornum {
     my $step  = defined $stmt->{step}
         ? $self->_tonumber_strict($self->_eval_expr($scope, $stmt->{step}), $line)
         : 1;
-    $self->_runtime_error("'for' step is zero", $line) if $step == 0;
-
+    # LuaJIT tests `step >= 0`, so a zero step loops until something breaks out.
     my $val = $start;
-    while ($step > 0 ? $val <= $stop : $val >= $stop) {
+    while ($step >= 0 ? $val <= $stop : $val >= $stop) {
         my $iter_scope = $self->_new_scope($scope);
         $self->_declare_local($iter_scope, $stmt->{var}, $val);
         last unless $self->_run_loop_body($iter_scope, $stmt->{body});
-        $val += $step;
+        $val = PureLua::Number::add($val, $step);
     }
 }
 
@@ -1850,7 +2972,8 @@ sub _exec_assign {
         }
     }
     my @vals = $self->_eval_explist($scope, $exprs);
-    for my $i (0 .. $#prepared) {
+    # LuaJIT stores right to left, so with a repeated target the leftmost value wins.
+    for my $i (reverse 0 .. $#prepared) {
         my $p = $prepared[$i];
         if (exists $p->{name}) { $self->_set_var($scope, $p->{name}, $vals[$i]); }
         else                   { $self->_table_set($p->{obj}, $p->{key}, $vals[$i]); }
@@ -1963,7 +3086,7 @@ sub _eval_expr {
     return undef                                   if $type eq 'nil';
     return $TRUE                                    if $type eq 'true';
     return $FALSE                                    if $type eq 'false';
-    return $node->{value}                            if $type eq 'number';
+    return $node->{value}                            if $type eq 'number'; # already a double, see PureLua::Lexer
     return _mkstr($node->{value})                    if $type eq 'string';
     return $self->_get_var($scope, $node->{name})    if $type eq 'name';
     return $self->_eval_expr($scope, $node->{expr})  if $type eq 'paren';
@@ -1989,34 +3112,134 @@ sub _eval_expr {
     $self->_runtime_error("unknown expression type '$type'", $node->{line});
 }
 
+my %ARITH = (
+    '+' => \&PureLua::Number::add,
+    '-' => \&PureLua::Number::sub_,
+    '*' => \&PureLua::Number::mul,
+    '/' => \&PureLua::Number::div,
+    '%' => \&PureLua::Number::mod,
+    '^' => \&PureLua::Number::pow,
+);
+
+# Table constructors build their table the way LuaJIT's compiled
+# bytecode does, because the resulting layout decides `#` and pairs()
+# order: constant fields go into a template table (BC_TDUP) built once,
+# a constructor without any gets TNEW's preallocated sizes, the rest are
+# stored at run time in field order, and a trailing multi-value call is
+# spread into the array part (BC_TSETM).
 sub _eval_table {
     my ($self, $scope, $node) = @_;
-    my $tbl    = PureLua::Table->new;
-    my $fields = $node->{fields};
-    my $next_index = 1;
-
-    for my $i (0 .. $#$fields) {
-        my $f = $fields->[$i];
-        if ($f->{type} eq 'named') {
-            $tbl->set(_mkstr($f->{key}), $self->_eval_expr($scope, $f->{value}));
+    my $plan = $node->{_plan} //= $self->_table_plan($node);
+    my $tbl = $plan->{template}
+        ? $plan->{template}->dup
+        : PureLua::Table->new($plan->{asize}, $plan->{hbits});
+    for my $op (@{ $plan->{ops} }) {
+        my ($kind, $key, $value) = @$op;
+        if ($kind eq 'multi') {
+            my @vals = $self->_eval_multi($scope, $value);
+            next unless @vals;
+            my $needed = $key + @vals;
+            $tbl->resize($needed + 1, $tbl->hash_bits) if $needed > $tbl->asize;
+            $tbl->set_array_slot($key + $_, $vals[$_]) for 0 .. $#vals;
+            next;
         }
-        elsif ($f->{type} eq 'keyed') {
-            $tbl->set($self->_eval_expr($scope, $f->{key}), $self->_eval_expr($scope, $f->{value}));
-        }
-        elsif ($i == $#$fields) {
-            # Only the last positional field expands to multiple slots.
-            $tbl->set($next_index++, $_) for $self->_eval_multi($scope, $f->{value});
-        }
-        else {
-            $tbl->set($next_index++, $self->_eval_expr($scope, $f->{value}));
-        }
+        my $k = $kind eq 'expr' ? $self->_eval_expr($scope, $key) : $key;
+        $tbl->set($k, $self->_eval_expr($scope, $value));
     }
     return $tbl;
+}
+
+# lj_parse.c's expr_table, run over the constructor's fields.
+sub _table_plan {
+    my ($self, $node) = @_;
+    my ($narr, $nhash, $needarr, $vcall) = (1, 0, 0, 0);
+    my ($template, @ops);
+    for my $f (@{ $node->{fields} }) {
+        $vcall = 0;
+        my ($key_known, $key, $key_kind);
+        if ($f->{type} eq 'keyed') {
+            ($key_known, $key, $key_kind) = $self->_const_value($f->{key});
+            if ($key_known && $key_kind eq 'number' && $key == 0) { $needarr = 1 } else { $nhash++ }
+        }
+        elsif ($f->{type} eq 'named') {
+            ($key_known, $key, $key_kind) = (1, _mkstr($f->{key}), 'string');
+            $nhash++;
+        }
+        else {
+            ($key_known, $key, $key_kind) = (1, $narr, 'number');
+            $narr++;
+            $needarr = $vcall = 1;
+        }
+        my ($val_known, $val) = $self->_const_value($f->{value});
+        if ($key_known && $key_kind ne 'nil' && ($key_kind eq 'string' || $val_known)) {
+            $template //= PureLua::Table->new($needarr ? $narr : 0, PureLua::Table::hbits_for_size($nhash));
+            $vcall = 0;
+            $template->place($key);
+            my $keep = $key_kind eq 'string' ? $PureLua::Table::KEEP_KEY : undef;
+            if ($val_known) {
+                $template->set_template_value($key, $val // $keep);
+            }
+            else {
+                $template->set_template_value($key, $PureLua::Table::KEEP_KEY);
+                push @ops, [ 'const', $key, $f->{value} ];
+            }
+            next;
+        }
+        $vcall = 0 unless $f->{value}{type} =~ /\A(?:call|methodcall|vararg)\z/;
+        push @ops, $key_known ? [ 'const', $key, $f->{value} ] : [ 'expr', $f->{key}, $f->{value} ];
+    }
+    $ops[-1] = [ 'multi', $narr - 1, $ops[-1][2] ] if $vcall;
+    if (!$template) {
+        my $asize = !$needarr ? 0 : $narr < 3 ? 3 : $narr > 0x7ff ? 0x7ff : $narr;
+        return { asize => $asize, hbits => PureLua::Table::hbits_for_size($nhash), ops => \@ops };
+    }
+    $template->resize($narr, $template->hash_bits) if $needarr && $template->asize < $narr;
+    return { template => $template, ops => \@ops };
+}
+
+# The parser's constant folding: (1, value, kind) for an expression
+# LuaJIT compiles to a constant, () otherwise. Arithmetic folds only
+# when the result is neither NaN nor -0.
+sub _const_value {
+    my ($self, $node) = @_;
+    my $type = $node->{type};
+    return (1, 0 + $node->{value}, 'number')   if $type eq 'number';
+    return (1, _mkstr($node->{value}), 'string') if $type eq 'string';
+    return (1, undef, 'nil')                   if $type eq 'nil';
+    return (1, $TRUE, 'bool')                  if $type eq 'true';
+    return (1, $FALSE, 'bool')                 if $type eq 'false';
+    return $self->_const_value($node->{expr})  if $type eq 'paren';
+    if ($type eq 'unop') {
+        my ($known, $v, $kind) = $self->_const_value($node->{expr});
+        return () unless $known;
+        if ($node->{op} eq 'not') {
+            return (1, ($kind eq 'nil' || ($kind eq 'bool' && !$$v)) ? $TRUE : $FALSE, 'bool');
+        }
+        return (1, PureLua::Number::unm($v), 'number') if $node->{op} eq '-' && $kind eq 'number' && $v != 0;
+        return ();
+    }
+    return () unless $type eq 'binop';
+    my $op = $node->{op};
+    my ($lknown, $lv, $lkind) = $self->_const_value($node->{lhs});
+    return () unless $lknown;
+    my $left_truthy = !($lkind eq 'nil' || ($lkind eq 'bool' && !$$lv));
+    return $self->_const_value($node->{rhs}) if ($op eq 'and' && $left_truthy) || ($op eq 'or' && !$left_truthy);
+    return () unless $ARITH{$op} && $lkind eq 'number';
+    my ($rknown, $rv, $rkind) = $self->_const_value($node->{rhs});
+    return () unless $rknown && $rkind eq 'number';
+    my $r = $ARITH{$op}->($lv, $rv);
+    return () if PureLua::Number::is_nan($r) || ($r == 0 && PureLua::Number::signbit($r));
+    return (1, $r, 'number');
 }
 
 sub _table_get {
     my ($self, $obj, $key, $line) = @_;
     return $obj->get($key) if ref($obj) eq 'PureLua::Table';
+    # Strings index the string library, as through real Lua's string metatable.
+    if (ref($obj) eq 'PureLua::Str') {
+        my $strlib = $self->{globals}->get(PureLua::Table::wrap_str('string'));
+        return ref($strlib) eq 'PureLua::Table' ? $strlib->get($key) : undef;
+    }
     $self->_runtime_error('attempt to index a ' . $self->_typename($obj) . ' value', $line);
 }
 
@@ -2042,19 +3265,9 @@ sub _typename {
 sub _tonumber {
     my ($self, $v) = @_;
     return undef unless defined $v;
-    return $v + 0 unless ref $v;
+    return $v unless ref $v;
     return undef unless ref($v) eq 'PureLua::Str';
-    my $s = $$v;
-    # Perl's own string-to-number coercion (`+0`) does NOT understand a
-    # "0x..." prefix (`"0x10" + 0` is 0, not 16) - found via the wider
-    # corpus sweep tripping over a literal `"0x2010"` string value real
-    # Lua auto-coerces correctly. The hex branch needs `hex()` explicitly.
-    if ($s =~ /\A\s*(-?)0[xX]([0-9a-fA-F]+)\s*\z/) {
-        my $n = hex($2);
-        return $1 eq '-' ? -$n : $n;
-    }
-    return $s + 0 if $s =~ /\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*\z/;
-    return undef;
+    return PureLua::Number::scan($$v);
 }
 
 sub _tonumber_strict {
@@ -2076,16 +3289,10 @@ sub _tostring {
     my ($self, $v) = @_;
     return 'nil' unless defined $v;
     return $$v ? 'true' : 'false' if ref($v) eq 'PureLua::Boolean';
-    return "table: $v"            if ref($v) eq 'PureLua::Table';
-    return "function: $v"         if ref($v) eq 'PureLua::Function' || ref($v) eq 'CODE';
+    return sprintf('table: %#x', Scalar::Util::refaddr($v)) if ref($v) eq 'PureLua::Table';
+    return sprintf('function: %#x', Scalar::Util::refaddr($v)) if ref($v) eq 'PureLua::Function' || ref($v) eq 'CODE';
     return $$v                    if ref($v) eq 'PureLua::Str';
-    return sprintf('%.14g', $v); # must be a number
-}
-
-sub _lua_floor {
-    my ($self, $x) = @_;
-    my $i = int($x);
-    return ($i > $x) ? $i - 1 : $i;
+    return PureLua::Number::to_string($v); # must be a number
 }
 
 sub _values_equal {
@@ -2115,6 +3322,7 @@ sub _compare {
     return _bool($result);
 }
 
+
 sub _eval_binop {
     my ($self, $scope, $node) = @_;
     my $op = $node->{op};
@@ -2134,16 +3342,17 @@ sub _eval_binop {
     my $r    = $self->_eval_expr($scope, $node->{rhs});
     my $line = $node->{line};
 
-    return $self->_tonumber_strict($l, $line) + $self->_tonumber_strict($r, $line) if $op eq '+';
-    return $self->_tonumber_strict($l, $line) - $self->_tonumber_strict($r, $line) if $op eq '-';
-    return $self->_tonumber_strict($l, $line) * $self->_tonumber_strict($r, $line) if $op eq '*';
-    return $self->_tonumber_strict($l, $line) / $self->_tonumber_strict($r, $line) if $op eq '/';
-    return $self->_tonumber_strict($l, $line) ** $self->_tonumber_strict($r, $line) if $op eq '^';
-    if ($op eq '%') {
-        my ($a, $b) = ($self->_tonumber_strict($l, $line), $self->_tonumber_strict($r, $line));
-        return $a - $self->_lua_floor($a / $b) * $b;
+    if (my $arith = $ARITH{$op}) {
+        return $arith->($self->_tonumber_strict($l, $line), $self->_tonumber_strict($r, $line));
     }
-    return _mkstr($self->_tostring($l) . $self->_tostring($r)) if $op eq '..';
+    if ($op eq '..') {
+        for my $v ($l, $r) {
+            my $type = $self->_typename($v);
+            $self->_runtime_error("attempt to concatenate a $type value", $line)
+                unless $type eq 'string' || $type eq 'number';
+        }
+        return _mkstr($self->_tostring($l) . $self->_tostring($r));
+    }
 
     return _bool($self->_values_equal($l, $r))  if $op eq '==';
     return _bool(!$self->_values_equal($l, $r)) if $op eq '~=';
@@ -2157,7 +3366,7 @@ sub _eval_unop {
     my $v  = $self->_eval_expr($scope, $node->{expr});
     my $op = $node->{op};
 
-    return -$self->_tonumber_strict($v, $node->{line}) if $op eq '-';
+    return PureLua::Number::unm($self->_tonumber_strict($v, $node->{line})) if $op eq '-';
     return _is_truthy($v) ? $FALSE : $TRUE              if $op eq 'not';
     if ($op eq '#') {
         return $v->lua_length if ref($v) eq 'PureLua::Table';
