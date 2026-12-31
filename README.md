@@ -272,6 +272,10 @@ every field the device reports, including extended properties
 (`security`, `self_clean`, `voice_control`, …) that `ac.pl --caps` can't
 see.
 
+`--token`, `--key` and `--device-id` are not model fields: they switch the
+same `--get`/`--set` to LAN V3 and combine with any of the flags above; see
+[Cloud + LAN V3](#cloud--lan-v3-ac-cloudpl--experimental).
+
 ### Doing it by hand
 
 `download_and_bundle.pl` is these two steps glued together, for every
@@ -417,7 +421,16 @@ works with the module:
    ```sh
    ./ac-T_0000_AC_xxx.pl --ip 192.168.1.2 --get \
      --token <TOKEN> --key <KEY> --device-id <APPLIANCE_ID>
+
+   ./ac-T_0000_AC_xxx.pl --ip 192.168.1.2 --set --power on --temperature 24 \
+     --token <TOKEN> --key <KEY> --device-id <APPLIANCE_ID>
    ```
+
+   The `--set` flags are your model's, as `--help` lists them (see
+   [Use it](#use-it)); the three V3 flags go along with any of them. If the
+   module does not answer the V3 handshake, the script says so and points
+   out that a unit answering `ac.pl --get` is a LAN V2 module that needs no
+   V3 keys.
 
 None of this has been run against a real V3-locked unit; it is tested
 against a simulated module only. If you have a V3 unit and can confirm it
