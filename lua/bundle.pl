@@ -87,13 +87,8 @@ sub rewrite_ac_ng {
     );
 
     $src = assert_sub( $src, 1,
-        qr/'ip=s', 'lua=s', 'get', 'set', 'debug', 'help',/,
-        q{'ip=s', 'get', 'set', 'debug', 'help',}
-    );
-
-    $src = assert_sub( $src, 1,
-        qr/if \( \$opt\{help\} \|\| !\$opt\{ip\} \|\| !\$opt\{lua\} \) \{/,
-        q#if ( $opt{help} || !$opt{ip} ) {#
+        qr/use constant CORE_OPTIONS => \( 'ip=s', 'lua=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' \);/,
+        q{use constant CORE_OPTIONS => ( 'ip=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' );}
     );
 
     $src = assert_sub(
@@ -109,7 +104,7 @@ USAGE
 
     $src = assert_sub(
         $src, 1,
-        qr/my \$device_src = do \{\n        open my \$fh, '<', \$opt\{lua\} or die "open \$opt\{lua\}: \$!\\n";\n        local \$\/;\n        <\$fh>;\n    \};/,
+        qr/my \$device_src = defined \$opt\{lua\} \? do \{\n        open my \$fh, '<', \$opt\{lua\} or die "open \$opt\{lua\}: \$!\\n";\n        local \$\/;\n        <\$fh>;\n    \} : undef;/,
         <<'PERL'
     my $device_src = do {
         binmode(DATA);
@@ -117,11 +112,6 @@ USAGE
         <DATA>;
     };
 PERL
-    );
-
-    $src = assert_sub( $src, 1,
-        qr/next if \$k =~ \/\^\(ip\|lua\|get\|set\|debug\|help\|token\|key\|device-id\)\$\/;/,
-        q{next if $k =~ /^(ip|get|set|debug|help|token|key|device-id)$/;}
     );
 
     return $src;

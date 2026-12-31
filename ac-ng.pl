@@ -38,6 +38,8 @@ use constant {
     EMPTY_STR    => '',
 };
 
+use constant CORE_OPTIONS => ( 'ip=s', 'lua=s', 'get', 'set', 'debug', 'help', 'token=s', 'key=s', 'device-id=s' );
+
 use constant { KEY_SIGN => 'xhdiwjnchekd4d512chdjx5d8e4c394D2D7S' };
 use constant { KEY => '6a92ef406bad2f0359baad994171ea6d' }; # md5(KEY_SIGN)
 
@@ -927,34 +929,197 @@ sub cmd_set {
     return 1;
 }
 
-# --- CLI ---
+# --- --set flags, read from the device script itself ---
 #
-# Guarded by `unless (caller)` so t/ac_ng.t can `require` this file to
-# exercise lua_run/lua_table_literal/cmd_get/cmd_set directly (against the
-# real device .lua, no network) without Getopt::Long dying on missing
-# --ip/--lua or the script trying to hit the network at require time.
+# Device scripts compare the control JSON's fields against constants in
+# the functions jsonToData calls, e.g.
+#   if (streams[keyT["KEY_MODE"]] == keyV["VALUE_MODE_COOL"]) then
+#   keyP["fanspeedValue"] = checkBoundary(streams[keyT["KEY_FANSPEED"]], 1, 102)
+# with keys and values written as literals, keyT[...]/keyV[...] entries
+# or KEY_* locals. Walking the parsed script for those comparisons gives
+# the fields --set can pass and, where the script spells them out, their
+# values or bounds. Values are listed as the script compares them, even
+# where that is a vendor typo (Q1B compares buzzer against the literal
+# "VALUE_FUNCTION_ON").
 
-unless (caller) {
-    my %opt;
-    Getopt::Long::GetOptions(
-        \%opt,
-        'ip=s', 'lua=s', 'get', 'set', 'debug', 'help',
-        'token=s', 'key=s', 'device-id=s',
-        'power=s', 'mode=s', 'temperature=f', 'wind_speed=s',
-        map { "$_=s" } qw[
-          wind_swing_lr wind_swing_ud strong_wind comfort_sleep purifier eco dry
-          prevent_cold power_saving ptc buzzer tubro comfort_power_save
-          natural_wind screen_display no_wind_sense fa_no_wind_sense security
-          self_clean wind_avoid intelligent_wind child_prevent_cold_wind
-          little_angel cool_hot_sense gentle_wind_sense even_wind single_tuyere
-          extreme_wind voice_control pre_cool_hot nobody_energy_save water_pump
-          intelligent_control prevent_super_cool wind_straight
-          auto_prevent_straight_wind yb_wind_avoid
-        ],
-    ) or die "bad options\n";
+# Tables whose string-keyed reads are the control JSON in device scripts.
+my %CONTROL_TABLE_NAME = map { $_ => 1 } qw(streams control);
 
-    if ( $opt{help} || !$opt{ip} || !$opt{lua} ) {
-        print STDERR <<'USAGE';
+sub control_properties {
+    my ($device_src) = @_;
+    my $ast = PureLua::Parser->parse($device_src);
+
+    my ( %field_const, %name_const );
+    lua_ast_walk( $ast, sub {
+        my ($n) = @_;
+        my ( $targets, $exprs );
+        if ( $n->{type} eq 'assign' ) {
+            ( $targets, $exprs ) = ( $n->{targets}, $n->{exprs} );
+        }
+        elsif ( $n->{type} eq 'local' ) {
+            ( $targets, $exprs ) = ( [ map { { type => 'name', name => $_ } } @{ $n->{names} } ], $n->{exprs} );
+        }
+        else {
+            return;
+        }
+        for my $i ( 0 .. $#$targets ) {
+            my ( $t, $e ) = ( $targets->[$i], $exprs->[$i] );
+            next unless $e && $e->{type} eq 'string';
+            if ( $t->{type} eq 'name' ) {
+                $name_const{ $t->{name} } = $e->{value};
+            }
+            elsif ( $t->{type} eq 'index' && $t->{obj}{type} eq 'name' && $t->{key}{type} eq 'string' ) {
+                $field_const{"$t->{obj}{name}\0$t->{key}{value}"} = $e->{value};
+            }
+        }
+    } );
+
+    # (1, value) for an expression with a known constant value, () otherwise.
+    my $constant = sub {
+        my ($e) = @_;
+        $e = $e->{expr} while $e->{type} eq 'paren';
+        return ( 1, $e->{value} ) if $e->{type} eq 'string' || $e->{type} eq 'number';
+        return ( 1, undef ) if $e->{type} eq 'nil';
+        return ( 1, -$e->{expr}{value} )
+          if $e->{type} eq 'unop' && $e->{op} eq '-' && $e->{expr}{type} eq 'number';
+        return ( 1, $name_const{ $e->{name} } ) if $e->{type} eq 'name' && exists $name_const{ $e->{name} };
+        if ( $e->{type} eq 'index' && $e->{obj}{type} eq 'name' && $e->{key}{type} eq 'string' ) {
+            my $k = "$e->{obj}{name}\0$e->{key}{value}";
+            return ( 1, $field_const{$k} ) if exists $field_const{$k};
+        }
+        return;
+    };
+    my $control_field = sub {
+        my ($e) = @_;
+        $e = $e->{expr} while $e->{type} eq 'paren';
+        return undef
+          unless $e->{type} eq 'index' && $e->{obj}{type} eq 'name' && $CONTROL_TABLE_NAME{ $e->{obj}{name} };
+        my ( $known, $key ) = $constant->( $e->{key} );
+        return $known && defined $key && $key =~ /\A[a-z][a-z0-9_]*\z/ ? $key : undef;
+    };
+
+    my %prop;
+    lua_ast_walk( lua_reachable_bodies( $ast, 'jsonToData' ), sub {
+        my ($n) = @_;
+        if ( $n->{type} eq 'binop' && ( $n->{op} eq '==' || $n->{op} eq '~=' ) ) {
+            for my $side ( [ $n->{lhs}, $n->{rhs} ], [ $n->{rhs}, $n->{lhs} ] ) {
+                my $field = $control_field->( $side->[0] ) // next;
+                my ( $known, $value ) = $constant->( $side->[1] );
+                next unless $known;
+                $prop{$field}{values} //= {};
+                $prop{$field}{values}{$value} = 1 if defined $value;
+            }
+        }
+        elsif ( $n->{type} eq 'call' && $n->{func}{type} eq 'name' && $n->{func}{name} eq 'checkBoundary' ) {
+            my $field = $control_field->( $n->{args}[0] // return ) // return;
+            my ( $lo_known, $lo ) = $constant->( $n->{args}[1] // return );
+            my ( $hi_known, $hi ) = $constant->( $n->{args}[2] // return );
+            $prop{$field}{values} //= {};
+            $prop{$field}{ranges}{"$lo..$hi"} = [ $lo, $hi ]
+              if $lo_known && $hi_known && defined $lo && defined $hi;
+        }
+    } );
+    return \%prop;
+}
+
+# Function bodies reachable from $entry through calls by name, or the
+# whole chunk if $entry is not defined in it.
+sub lua_reachable_bodies {
+    my ( $ast, $entry ) = @_;
+    my %body;
+    lua_ast_walk( $ast, sub {
+        my ($n) = @_;
+        if ( $n->{type} eq 'function' && $n->{target} && $n->{target}{type} eq 'name' ) {
+            $body{ $n->{target}{name} } = $n->{body};
+        }
+        elsif ( $n->{type} eq 'localfunction' ) {
+            $body{ $n->{name} } = $n->{body};
+        }
+        elsif ( $n->{type} eq 'local' || $n->{type} eq 'assign' ) {
+            my @names = $n->{type} eq 'local'
+              ? @{ $n->{names} }
+              : map { $_->{type} eq 'name' ? $_->{name} : undef } @{ $n->{targets} };
+            for my $i ( 0 .. $#names ) {
+                my $e = $n->{exprs}[$i];
+                $body{ $names[$i] } = $e->{body} if defined $names[$i] && $e && $e->{type} eq 'function';
+            }
+        }
+    } );
+    return $ast unless $body{$entry};
+
+    my %seen = ( $entry => 1 );
+    my @todo = ($entry);
+    while ( defined( my $f = shift @todo ) ) {
+        lua_ast_walk( $body{$f}, sub {
+            my ($n) = @_;
+            return unless $n->{type} eq 'call' && $n->{func}{type} eq 'name';
+            my $callee = $n->{func}{name};
+            push @todo, $callee if $body{$callee} && !$seen{$callee}++;
+        } );
+    }
+    return [ map { $body{$_} } sort keys %seen ];
+}
+
+sub lua_ast_walk {
+    my ( $node, $visit ) = @_;
+    if ( ref $node eq 'ARRAY' ) {
+        lua_ast_walk( $_, $visit ) for @$node;
+        return;
+    }
+    return unless ref $node eq 'HASH';
+    $visit->($node) if defined $node->{type};
+    lua_ast_walk( $node->{$_}, $visit ) for grep { ref $node->{$_} } sort keys %$node;
+}
+
+# cmd_set rewrites these two before handing them to the script.
+my %SET_FLAG_NOTE = (
+    temperature => 'step 0.5',
+    wind_speed  => 'or ' . join( '|', sort keys %WIND_SPEED_CODE ),
+);
+
+sub set_flags_help {
+    my ($props) = @_;
+    my ( @detailed, @on_off, @unspecified );
+    for my $name ( sort keys %$props ) {
+        my $p      = $props->{$name};
+        my @values = sort keys %{ $p->{values} };
+        my @ranges = map { $p->{ranges}{$_} } sort keys %{ $p->{ranges} // {} };
+        if ( "@values" eq 'off on' && !@ranges ) {
+            push @on_off, $name;
+        }
+        elsif ( @values || @ranges ) {
+            my @parts = ( ( @values ? join( '|', @values ) : () ), map { "$_->[0]..$_->[1]" } @ranges );
+            my $desc  = join( ' or ', @parts );
+            $desc .= ", $SET_FLAG_NOTE{$name}" if $SET_FLAG_NOTE{$name};
+            push @detailed, sprintf( "  --%-28s %s\n", $name, $desc );
+        }
+        else {
+            push @unspecified, $name;
+        }
+    }
+    my $help = "--set flags this model's script reads (its own field names):\n" . join( '', @detailed );
+    $help .= "  on|off:\n" . wrap_words( 4, @on_off ) if @on_off;
+    $help .= "  value format not spelled out in the script:\n" . wrap_words( 4, @unspecified ) if @unspecified;
+    return $help;
+}
+
+sub wrap_words {
+    my ( $indent, @words ) = @_;
+    my ( $out, $line ) = ( '', '' );
+    for my $w (@words) {
+        if ( length($line) && $indent + length($line) + 1 + length($w) > 78 ) {
+            $out .= ( ' ' x $indent ) . "$line\n";
+            $line = '';
+        }
+        $line = length($line) ? "$line $w" : $w;
+    }
+    $out .= ( ' ' x $indent ) . "$line\n" if length $line;
+    return $out;
+}
+
+sub usage_text {
+    my ($props) = @_;
+    my $usage = <<'USAGE';
 Usage:
   ac-ng.pl --ip <addr> --lua <model.lua> --get
   ac-ng.pl --ip <addr> --lua <model.lua> --set --power on --mode cool --temperature 24
@@ -972,24 +1137,21 @@ issues for an appliance; ac-cloud.pl --get finds the one the module accepts.
 
 --get with no other flags decodes every field the device reports.
 
---set flags (names match the device script's own field names, not ac.pl's):
-  --power            on|off
-  --mode             auto|cool|dry|heat|fan
-  --temperature      16..30 (step 0.5)
-  --wind_speed       auto|high|medium|low|silent, or a raw number
-  --<flag> on|off, one of:
-    wind_swing_lr wind_swing_ud strong_wind comfort_sleep purifier eco dry
-    prevent_cold power_saving ptc buzzer tubro comfort_power_save
-    natural_wind screen_display no_wind_sense fa_no_wind_sense security
-    self_clean wind_avoid intelligent_wind child_prevent_cold_wind
-    little_angel cool_hot_sense gentle_wind_sense even_wind single_tuyere
-    extreme_wind voice_control pre_cool_hot nobody_energy_save water_pump
-    intelligent_control prevent_super_cool wind_straight
-    auto_prevent_straight_wind yb_wind_avoid
 USAGE
-        exit( $opt{help} ? 0 : 2 );
-    }
+    return $usage . ( $props ? set_flags_help($props) : "Add --lua <model.lua> to list the --set flags its script reads.\n" );
+}
 
+# --- CLI ---
+#
+# Guarded by `unless (caller)` so t/ac_ng.t can `require` this file to
+# exercise lua_run/lua_table_literal/cmd_get/cmd_set directly (against the
+# real device .lua, no network) without Getopt::Long dying on missing
+# --ip/--lua or the script trying to hit the network at require time.
+
+unless (caller) {
+    my %opt;
+    Getopt::Long::Parser->new( config => ['pass_through'] )->getoptions( \%opt, CORE_OPTIONS )
+      or die "bad options\n";
     $DEBUG = 1 if $opt{debug};
 
     if ( defined $opt{token} || defined $opt{key} ) {
@@ -1007,21 +1169,28 @@ USAGE
         };
     }
 
-    my $device_src = do {
+    my $device_src = defined $opt{lua} ? do {
         open my $fh, '<', $opt{lua} or die "open $opt{lua}: $!\n";
         local $/;
         <$fh>;
-    };
+    } : undef;
+    my $props = defined $device_src ? control_properties($device_src) : undef;
+
+    if ( $opt{help} || !$opt{ip} || !defined $device_src ) {
+        print STDERR usage_text($props);
+        exit( $opt{help} ? 0 : 2 );
+    }
+
+    my %core = map { ( split /=/ )[0] => 1 } CORE_OPTIONS;
+    my %want;
+    Getopt::Long::GetOptionsFromArray( \@ARGV, \%want, map { "$_=s" } grep { !$core{$_} } sort keys %$props )
+      or die "unknown --set flag for this model; see --help\n";
+    die "unexpected arguments: @ARGV\n" if @ARGV;
 
     if ( $opt{get} ) {
         cmd_get( $opt{ip}, $device_src );
     }
     elsif ( $opt{set} ) {
-        my %want;
-        for my $k ( keys %opt ) {
-            next if $k =~ /^(ip|lua|get|set|debug|help|token|key|device-id)$/;
-            $want{$k} = $opt{$k} if defined $opt{$k};
-        }
         die "nothing to set (no property flags given)\n" unless %want;
         cmd_set( $opt{ip}, $device_src, %want );
         print "OK\n";
@@ -1030,5 +1199,4 @@ USAGE
         die "need --get or --set\n";
     }
 }
-
 1;
