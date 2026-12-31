@@ -12,7 +12,7 @@ account is needed for everyday use.
   through the official app (MSmartHome / NetHome Plus).
 - Your computer must be on the same network.
 - You need Perl 5.10 or newer. It is usually already installed on Linux and
-  macOS; check with `perl -v`.
+  macOS; check with `perl -v`. The scripts have not been tested on Windows.
 
 **1. Get the scripts**
 
@@ -29,8 +29,9 @@ cd midea-ac
 perl ac.pl --ip 255.255.255.255 --discover
 ```
 
-This prints the IP address of every unit that answers. If nothing shows up,
-see [Troubleshooting](#troubleshooting).
+This prints every unit that answers: its IP address (`address`), and also
+its `id` and serial number (`sn`), which come in handy later. If nothing
+shows up, see [Troubleshooting](#troubleshooting).
 
 **3. Read its current state**
 
@@ -155,6 +156,10 @@ cap_cool_max:30
 (Internally: B5 capabilities, including a second frame when needed, plus B1
 properties and group_data power/runtime.)
 
+Some Wi‑Fi modules do not answer the capability query at all. Then there
+are no `cap_*` lines and `cap_query:unsupported` is printed instead; the
+current state is still shown and `--get` / `--set` work as usual.
+
 ### Finding units
 
 ```sh
@@ -182,15 +187,25 @@ executable (common after a ZIP download or copying files). Either run
   `ac.pl --ip 192.168.1.0/24 --discover`.
 - Or look the unit's IP up in your router's list of connected devices.
 
-**`--get` says `timeout` or `no response`, but the IP is right.** Newer
-Wi‑Fi modules use LAN V3, which only accepts connections with keys issued by
-Midea's cloud. Neither `ac.pl` nor `ac-ng.pl` in this branch support that.
-LAN V3 support lives in the
+**`--get` says `timeout` or `no response`.** First rule out the usual
+causes:
+- The unit is powered (at the wall, not just switched off) and works in the
+  official app.
+- The IP is current: run `--discover` again, the router may have given the
+  unit a new address.
+- The computer is on the same network, not a guest Wi‑Fi or a VPN, and no
+  firewall blocks TCP port 6444.
+
+If all of that is fine and `--get` still times out, the unit's Wi‑Fi module
+most likely uses the newer **LAN V3** protocol. V3 only accepts
+connections with keys issued by Midea's cloud, and the scripts described in
+this README do not support it. Experimental V3 support is kept separately,
+in the
 [`lan-v3-wip`](https://github.com/ashevchuk/midea-ac/tree/lan-v3-wip#cloud--lan-v3-ac-cloudpl--experimental)
-branch: `ac-cloud.pl` fetches the cloud-issued token/key pair the module
-accepts, and `ac-ng.pl` and the bundled scripts take it as
-`--token`/`--key`/`--device-id` for the usual `--get` and `--set`. It is
-tested against a simulated module only, not a real V3 unit yet. To try it:
+branch of this repository: there `ac-cloud.pl` fetches the keys from your
+Midea account, and `ac-ng.pl` and the bundled scripts use them for the
+usual `--get` and `--set`. It has been tested against a simulated module
+only, not yet on a real V3 unit. To try it:
 
 ```sh
 git fetch origin lan-v3-wip && git checkout lan-v3-wip
@@ -224,9 +239,11 @@ You need your Midea account once, to download the script. After that,
 control is local and needs no account.
 
 **`ac-00000Q1B.pl`** in this repo is one such script, already built, for the
-**00000Q1B** model only. If that is not your model (check the label on the
-unit, or run `ac-check.pl --list` and look at the `sn` column), build your
-own as below.
+**00000Q1B** model only. To see whether that is your model, look at the `sn`
+that `ac.pl --discover` prints: if it contains `Q1B` (for example
+`P0000000Q1B…`), this script fits. Otherwise build your own as below. The
+ready-made script carries no serial number (see below); for 00000Q1B units
+that makes no difference.
 
 ### Build it: one command
 
@@ -245,7 +262,8 @@ lua/download_and_bundle.pl --out ./bundled --user you@example.com --pass '...'
 ```
 
 This logs in, downloads each appliance's protocol script, and writes a
-self-contained `ac-<script-name>.pl` into `./bundled/` for each. It needs no
+self-contained `ac-<script-name>.pl` into `./bundled/` for each, named after
+the protocol script, e.g. `ac-T_0000_AC_00000Q1B_2024013001.pl`. It needs no
 other files: copy it anywhere with Perl (a router, a NAS, …).
 
 Each bundle also carries that appliance's serial number. Protocol scripts
@@ -260,8 +278,8 @@ Same `--get` / `--set` shape as `ac.pl`, but flag names come from the device
 script's own field names:
 
 ```sh
-./bundled/ac-<yourmodel>.pl --ip 192.168.1.2 --get
-./bundled/ac-<yourmodel>.pl --ip 192.168.1.2 --set --power on --mode cool --temperature 24 --eco on
+./bundled/ac-<script-name>.pl --ip 192.168.1.2 --get
+./bundled/ac-<script-name>.pl --ip 192.168.1.2 --set --power on --mode cool --temperature 24 --eco on
 ```
 
 The `--set` flags are the fields your model's protocol script reads, so
@@ -269,7 +287,7 @@ they differ between models. `--help` lists them, read from the script
 itself, with the values or bounds the script checks:
 
 ```sh
-./bundled/ac-<yourmodel>.pl --help
+./bundled/ac-<script-name>.pl --help
 ac-ng.pl --lua lua/<model>.lua --help
 ```
 
