@@ -3,6 +3,9 @@ package PureLua::Eval;
 use strict;
 use warnings;
 
+use Scalar::Util ();
+
+use PureLua::Number;
 use PureLua::Table;
 
 # Lua's truthiness excludes only nil and false - 0 and "" are truthy, so
@@ -242,14 +245,13 @@ sub _exec_fornum {
     my $step  = defined $stmt->{step}
         ? $self->_tonumber_strict($self->_eval_expr($scope, $stmt->{step}), $line)
         : 1;
-    $self->_runtime_error("'for' step is zero", $line) if $step == 0;
-
+    # LuaJIT tests `step >= 0`, so a zero step loops until something breaks out.
     my $val = $start;
-    while ($step > 0 ? $val <= $stop : $val >= $stop) {
+    while ($step >= 0 ? $val <= $stop : $val >= $stop) {
         my $iter_scope = $self->_new_scope($scope);
         $self->_declare_local($iter_scope, $stmt->{var}, $val);
         last unless $self->_run_loop_body($iter_scope, $stmt->{body});
-        $val += $step;
+        $val = PureLua::Number::add($val, $step);
     }
 }
 
@@ -287,7 +289,8 @@ sub _exec_assign {
         }
     }
     my @vals = $self->_eval_explist($scope, $exprs);
-    for my $i (0 .. $#prepared) {
+    # LuaJIT stores right to left, so with a repeated target the leftmost value wins.
+    for my $i (reverse 0 .. $#prepared) {
         my $p = $prepared[$i];
         if (exists $p->{name}) { $self->_set_var($scope, $p->{name}, $vals[$i]); }
         else                   { $self->_table_set($p->{obj}, $p->{key}, $vals[$i]); }
@@ -400,7 +403,7 @@ sub _eval_expr {
     return undef                                   if $type eq 'nil';
     return $TRUE                                    if $type eq 'true';
     return $FALSE                                    if $type eq 'false';
-    return $node->{value}                            if $type eq 'number';
+    return $node->{value}                            if $type eq 'number'; # already a double, see PureLua::Lexer
     return _mkstr($node->{value})                    if $type eq 'string';
     return $self->_get_var($scope, $node->{name})    if $type eq 'name';
     return $self->_eval_expr($scope, $node->{expr})  if $type eq 'paren';
@@ -426,34 +429,134 @@ sub _eval_expr {
     $self->_runtime_error("unknown expression type '$type'", $node->{line});
 }
 
+my %ARITH = (
+    '+' => \&PureLua::Number::add,
+    '-' => \&PureLua::Number::sub_,
+    '*' => \&PureLua::Number::mul,
+    '/' => \&PureLua::Number::div,
+    '%' => \&PureLua::Number::mod,
+    '^' => \&PureLua::Number::pow,
+);
+
+# Table constructors build their table the way LuaJIT's compiled
+# bytecode does, because the resulting layout decides `#` and pairs()
+# order: constant fields go into a template table (BC_TDUP) built once,
+# a constructor without any gets TNEW's preallocated sizes, the rest are
+# stored at run time in field order, and a trailing multi-value call is
+# spread into the array part (BC_TSETM).
 sub _eval_table {
     my ($self, $scope, $node) = @_;
-    my $tbl    = PureLua::Table->new;
-    my $fields = $node->{fields};
-    my $next_index = 1;
-
-    for my $i (0 .. $#$fields) {
-        my $f = $fields->[$i];
-        if ($f->{type} eq 'named') {
-            $tbl->set(_mkstr($f->{key}), $self->_eval_expr($scope, $f->{value}));
+    my $plan = $node->{_plan} //= $self->_table_plan($node);
+    my $tbl = $plan->{template}
+        ? $plan->{template}->dup
+        : PureLua::Table->new($plan->{asize}, $plan->{hbits});
+    for my $op (@{ $plan->{ops} }) {
+        my ($kind, $key, $value) = @$op;
+        if ($kind eq 'multi') {
+            my @vals = $self->_eval_multi($scope, $value);
+            next unless @vals;
+            my $needed = $key + @vals;
+            $tbl->resize($needed + 1, $tbl->hash_bits) if $needed > $tbl->asize;
+            $tbl->set_array_slot($key + $_, $vals[$_]) for 0 .. $#vals;
+            next;
         }
-        elsif ($f->{type} eq 'keyed') {
-            $tbl->set($self->_eval_expr($scope, $f->{key}), $self->_eval_expr($scope, $f->{value}));
-        }
-        elsif ($i == $#$fields) {
-            # Only the last positional field expands to multiple slots.
-            $tbl->set($next_index++, $_) for $self->_eval_multi($scope, $f->{value});
-        }
-        else {
-            $tbl->set($next_index++, $self->_eval_expr($scope, $f->{value}));
-        }
+        my $k = $kind eq 'expr' ? $self->_eval_expr($scope, $key) : $key;
+        $tbl->set($k, $self->_eval_expr($scope, $value));
     }
     return $tbl;
+}
+
+# lj_parse.c's expr_table, run over the constructor's fields.
+sub _table_plan {
+    my ($self, $node) = @_;
+    my ($narr, $nhash, $needarr, $vcall) = (1, 0, 0, 0);
+    my ($template, @ops);
+    for my $f (@{ $node->{fields} }) {
+        $vcall = 0;
+        my ($key_known, $key, $key_kind);
+        if ($f->{type} eq 'keyed') {
+            ($key_known, $key, $key_kind) = $self->_const_value($f->{key});
+            if ($key_known && $key_kind eq 'number' && $key == 0) { $needarr = 1 } else { $nhash++ }
+        }
+        elsif ($f->{type} eq 'named') {
+            ($key_known, $key, $key_kind) = (1, _mkstr($f->{key}), 'string');
+            $nhash++;
+        }
+        else {
+            ($key_known, $key, $key_kind) = (1, $narr, 'number');
+            $narr++;
+            $needarr = $vcall = 1;
+        }
+        my ($val_known, $val) = $self->_const_value($f->{value});
+        if ($key_known && $key_kind ne 'nil' && ($key_kind eq 'string' || $val_known)) {
+            $template //= PureLua::Table->new($needarr ? $narr : 0, PureLua::Table::hbits_for_size($nhash));
+            $vcall = 0;
+            $template->place($key);
+            my $keep = $key_kind eq 'string' ? $PureLua::Table::KEEP_KEY : undef;
+            if ($val_known) {
+                $template->set_template_value($key, $val // $keep);
+            }
+            else {
+                $template->set_template_value($key, $PureLua::Table::KEEP_KEY);
+                push @ops, [ 'const', $key, $f->{value} ];
+            }
+            next;
+        }
+        $vcall = 0 unless $f->{value}{type} =~ /\A(?:call|methodcall|vararg)\z/;
+        push @ops, $key_known ? [ 'const', $key, $f->{value} ] : [ 'expr', $f->{key}, $f->{value} ];
+    }
+    $ops[-1] = [ 'multi', $narr - 1, $ops[-1][2] ] if $vcall;
+    if (!$template) {
+        my $asize = !$needarr ? 0 : $narr < 3 ? 3 : $narr > 0x7ff ? 0x7ff : $narr;
+        return { asize => $asize, hbits => PureLua::Table::hbits_for_size($nhash), ops => \@ops };
+    }
+    $template->resize($narr, $template->hash_bits) if $needarr && $template->asize < $narr;
+    return { template => $template, ops => \@ops };
+}
+
+# The parser's constant folding: (1, value, kind) for an expression
+# LuaJIT compiles to a constant, () otherwise. Arithmetic folds only
+# when the result is neither NaN nor -0.
+sub _const_value {
+    my ($self, $node) = @_;
+    my $type = $node->{type};
+    return (1, 0 + $node->{value}, 'number')   if $type eq 'number';
+    return (1, _mkstr($node->{value}), 'string') if $type eq 'string';
+    return (1, undef, 'nil')                   if $type eq 'nil';
+    return (1, $TRUE, 'bool')                  if $type eq 'true';
+    return (1, $FALSE, 'bool')                 if $type eq 'false';
+    return $self->_const_value($node->{expr})  if $type eq 'paren';
+    if ($type eq 'unop') {
+        my ($known, $v, $kind) = $self->_const_value($node->{expr});
+        return () unless $known;
+        if ($node->{op} eq 'not') {
+            return (1, ($kind eq 'nil' || ($kind eq 'bool' && !$$v)) ? $TRUE : $FALSE, 'bool');
+        }
+        return (1, PureLua::Number::unm($v), 'number') if $node->{op} eq '-' && $kind eq 'number' && $v != 0;
+        return ();
+    }
+    return () unless $type eq 'binop';
+    my $op = $node->{op};
+    my ($lknown, $lv, $lkind) = $self->_const_value($node->{lhs});
+    return () unless $lknown;
+    my $left_truthy = !($lkind eq 'nil' || ($lkind eq 'bool' && !$$lv));
+    return $self->_const_value($node->{rhs}) if ($op eq 'and' && $left_truthy) || ($op eq 'or' && !$left_truthy);
+    return () unless $ARITH{$op} && $lkind eq 'number';
+    my ($rknown, $rv, $rkind) = $self->_const_value($node->{rhs});
+    return () unless $rknown && $rkind eq 'number';
+    my $r = $ARITH{$op}->($lv, $rv);
+    return () if PureLua::Number::is_nan($r) || ($r == 0 && PureLua::Number::signbit($r));
+    return (1, $r, 'number');
 }
 
 sub _table_get {
     my ($self, $obj, $key, $line) = @_;
     return $obj->get($key) if ref($obj) eq 'PureLua::Table';
+    # Strings index the string library, as through real Lua's string metatable.
+    if (ref($obj) eq 'PureLua::Str') {
+        my $strlib = $self->{globals}->get(PureLua::Table::wrap_str('string'));
+        return ref($strlib) eq 'PureLua::Table' ? $strlib->get($key) : undef;
+    }
     $self->_runtime_error('attempt to index a ' . $self->_typename($obj) . ' value', $line);
 }
 
@@ -479,19 +582,9 @@ sub _typename {
 sub _tonumber {
     my ($self, $v) = @_;
     return undef unless defined $v;
-    return $v + 0 unless ref $v;
+    return $v unless ref $v;
     return undef unless ref($v) eq 'PureLua::Str';
-    my $s = $$v;
-    # Perl's own string-to-number coercion (`+0`) does NOT understand a
-    # "0x..." prefix (`"0x10" + 0` is 0, not 16) - found via the wider
-    # corpus sweep tripping over a literal `"0x2010"` string value real
-    # Lua auto-coerces correctly. The hex branch needs `hex()` explicitly.
-    if ($s =~ /\A\s*(-?)0[xX]([0-9a-fA-F]+)\s*\z/) {
-        my $n = hex($2);
-        return $1 eq '-' ? -$n : $n;
-    }
-    return $s + 0 if $s =~ /\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*\z/;
-    return undef;
+    return PureLua::Number::scan($$v);
 }
 
 sub _tonumber_strict {
@@ -513,16 +606,10 @@ sub _tostring {
     my ($self, $v) = @_;
     return 'nil' unless defined $v;
     return $$v ? 'true' : 'false' if ref($v) eq 'PureLua::Boolean';
-    return "table: $v"            if ref($v) eq 'PureLua::Table';
-    return "function: $v"         if ref($v) eq 'PureLua::Function' || ref($v) eq 'CODE';
+    return sprintf('table: %#x', Scalar::Util::refaddr($v)) if ref($v) eq 'PureLua::Table';
+    return sprintf('function: %#x', Scalar::Util::refaddr($v)) if ref($v) eq 'PureLua::Function' || ref($v) eq 'CODE';
     return $$v                    if ref($v) eq 'PureLua::Str';
-    return sprintf('%.14g', $v); # must be a number
-}
-
-sub _lua_floor {
-    my ($self, $x) = @_;
-    my $i = int($x);
-    return ($i > $x) ? $i - 1 : $i;
+    return PureLua::Number::to_string($v); # must be a number
 }
 
 sub _values_equal {
@@ -552,6 +639,7 @@ sub _compare {
     return _bool($result);
 }
 
+
 sub _eval_binop {
     my ($self, $scope, $node) = @_;
     my $op = $node->{op};
@@ -571,16 +659,17 @@ sub _eval_binop {
     my $r    = $self->_eval_expr($scope, $node->{rhs});
     my $line = $node->{line};
 
-    return $self->_tonumber_strict($l, $line) + $self->_tonumber_strict($r, $line) if $op eq '+';
-    return $self->_tonumber_strict($l, $line) - $self->_tonumber_strict($r, $line) if $op eq '-';
-    return $self->_tonumber_strict($l, $line) * $self->_tonumber_strict($r, $line) if $op eq '*';
-    return $self->_tonumber_strict($l, $line) / $self->_tonumber_strict($r, $line) if $op eq '/';
-    return $self->_tonumber_strict($l, $line) ** $self->_tonumber_strict($r, $line) if $op eq '^';
-    if ($op eq '%') {
-        my ($a, $b) = ($self->_tonumber_strict($l, $line), $self->_tonumber_strict($r, $line));
-        return $a - $self->_lua_floor($a / $b) * $b;
+    if (my $arith = $ARITH{$op}) {
+        return $arith->($self->_tonumber_strict($l, $line), $self->_tonumber_strict($r, $line));
     }
-    return _mkstr($self->_tostring($l) . $self->_tostring($r)) if $op eq '..';
+    if ($op eq '..') {
+        for my $v ($l, $r) {
+            my $type = $self->_typename($v);
+            $self->_runtime_error("attempt to concatenate a $type value", $line)
+                unless $type eq 'string' || $type eq 'number';
+        }
+        return _mkstr($self->_tostring($l) . $self->_tostring($r));
+    }
 
     return _bool($self->_values_equal($l, $r))  if $op eq '==';
     return _bool(!$self->_values_equal($l, $r)) if $op eq '~=';
@@ -594,7 +683,7 @@ sub _eval_unop {
     my $v  = $self->_eval_expr($scope, $node->{expr});
     my $op = $node->{op};
 
-    return -$self->_tonumber_strict($v, $node->{line}) if $op eq '-';
+    return PureLua::Number::unm($self->_tonumber_strict($v, $node->{line})) if $op eq '-';
     return _is_truthy($v) ? $FALSE : $TRUE              if $op eq 'not';
     if ($op eq '#') {
         return $v->lua_length if ref($v) eq 'PureLua::Table';

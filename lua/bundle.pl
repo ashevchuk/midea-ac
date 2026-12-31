@@ -18,13 +18,13 @@ die "usage: bundle.pl <device.lua> <output.pl>\n" unless $device_lua && $out_pat
 my $lua_dir    = $FindBin::Bin;              # lua/
 my $ac_ng_path = "$lua_dir/../ac-ng.pl";
 
-# Topological order: Table has no PureLua deps; Cjson/Eval depend on
+# Topological order: Number has no PureLua deps; Table depends on Number; Cjson/Eval depend on
 # Table; Parser depends on Lexer; Stdlib depends on Table/Pattern/Cjson.
 # (Load order only matters here because concatenation has no `use` to
 # resolve it — ac-ng.pl's own `use PureLua::Parser/Eval/Stdlib;` lines
 # never needed to spell out the transitive deps those modules' own `use`
 # lines already covered.)
-my @pure_lua_modules = qw[Table Lexer Pattern Cjson Parser Stdlib Eval];
+my @pure_lua_modules = qw[Number Table Lexer Pattern Cjson Parser Stdlib Eval];
 
 my $bundle = "#!/usr/bin/env perl\nuse strict;\nuse warnings;\n\n";
 

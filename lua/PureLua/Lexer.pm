@@ -3,9 +3,11 @@ package PureLua::Lexer;
 use strict;
 use warnings;
 
-# Lua 5.1 lexer, scoped to what the Midea device-protocol scripts actually
-# use (see .notes/2026-11-16-pure-perl-lua-engine-design.md): no goto
-# labels (5.2+), no hex floats (5.2+), no \xXX escapes (5.2+).
+use PureLua::Number;
+
+# Lua 5.1 lexer with LuaJIT 2.1's lexical extensions: hex float literals
+# and the \xXX, \z and \u{XXX} escapes. Not supported: goto labels and
+# FFI number suffixes (5LL, 1i), which fail as syntax errors.
 
 my %KEYWORDS = map { $_ => 1 } qw(
     and break do else elseif end false for function if in
@@ -177,12 +179,15 @@ sub _read_long_bracket_body {
     $self->_error("unterminated long bracket opened at line $open_line") if $idx < 0;
 
     my $content = substr($src, $start, $idx - $start);
-    my $nl_count = () = $content =~ /\n/g;
-    $self->{line} += $nl_count;
     $self->{pos} = $idx + length($close);
 
+    # Every newline sequence reads as "\n", as in real Lua.
+    $content =~ s/\r\n|\n\r|\r/\n/g;
+    my $nl_count = () = $content =~ /\n/g;
+    $self->{line} += $nl_count;
+
     # A newline right after the opening bracket is dropped.
-    $content =~ s/\A\r\n|\A\n\r|\A\n|\A\r//;
+    $content =~ s/\A\n//;
     return $content;
 }
 
@@ -232,6 +237,33 @@ sub _read_escape {
         $self->_skip_newline;
         return "\n";
     }
+    if ($e eq 'x') {
+        my $hex = substr($src, $self->{pos} + 1, 2);
+        $self->_error("invalid escape sequence '\\x$hex'") unless $hex =~ /\A[0-9a-fA-F]{2}\z/;
+        $self->{pos} += 3;
+        return chr(hex $hex);
+    }
+    if ($e eq 'z') {
+        $self->{pos}++;
+        while ($self->{pos} < length($src)) {
+            my $c = substr($src, $self->{pos}, 1);
+            if    ($c eq "\n" || $c eq "\r") { $self->_skip_newline; }
+            elsif ($c =~ /[ \t\x0b\f]/)     { $self->{pos}++; }
+            else                            { last; }
+        }
+        return '';
+    }
+    if ($e eq 'u') {
+        pos($src) = $self->{pos} + 1;
+        $self->_error("invalid escape sequence '\\u'") unless $src =~ /\G\{([0-9a-fA-F]+)\}/gc;
+        my $digits = $1;
+        my $code   = hex $digits;
+        $self->_error("invalid escape sequence '\\u{$digits}'") if length($digits) > 8 || $code > 0x10FFFF;
+        $self->{pos} = pos($src);
+        my $char = chr $code;
+        utf8::encode($char);
+        return $char;
+    }
     if ($e =~ /[0-9]/) {
         my $digits = '';
         for (1 .. 3) {
@@ -247,23 +279,25 @@ sub _read_escape {
     $self->_error("invalid escape sequence '\\$e' (string opened at line $start_line)");
 }
 
+# Collects a numeral the way LuaJIT's lexer does (identifier characters,
+# dots, and a sign right after the exponent letter), then converts the
+# whole text, so "3x" or "1..2" is one malformed number, not two tokens.
 sub _read_number {
     my ($self) = @_;
-    my $src = $self->{src};
-    pos($src) = $self->{pos};
-
-    if ($src =~ /\G0[xX]([0-9a-fA-F]+)/gc) {
-        $self->{pos} = pos($src);
-        return hex($1);
+    my $src  = $self->{src};
+    my $exp  = substr($src, $self->{pos}, 2) =~ /\A0[xX]/ ? 'p' : 'e';
+    my $text = '';
+    my $prev = '';
+    while ($self->{pos} < length $src) {
+        my $c = substr($src, $self->{pos}, 1);
+        last unless $c =~ /[0-9A-Za-z_.]/ || ord($c) >= 0x80 || ($c =~ /[+-]/ && lc($prev) eq $exp);
+        $text .= $c;
+        $prev = $c;
+        $self->{pos}++;
     }
-
-    if ($src =~ m{\G(?:\d+\.\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)}g) {
-        my $text = $&;
-        $self->{pos} = pos($src);
-        return $text + 0;
-    }
-
-    $self->_error("malformed number");
+    my $value = PureLua::Number::scan($text);
+    $self->_error("malformed number near '$text'") unless defined $value && $text =~ /\A[0-9.]/;
+    return $value;
 }
 
 1;

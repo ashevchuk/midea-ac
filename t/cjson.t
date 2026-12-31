@@ -5,6 +5,7 @@ use warnings;
 use Test::More;
 use FindBin qw($Bin);
 use lib "$Bin/../lua";
+use JSON::PP ();
 
 use PureLua::Parser;
 use PureLua::Eval;
@@ -18,6 +19,17 @@ sub run_lua {
     return map { $eval->str_value($_) } $eval->run($ast);
 }
 
+# Lua leaves pairs() order unspecified, so the order of an encoded
+# object's keys is too: compare JSON texts with their keys sorted. Types
+# survive the round trip through JSON::PP, so "1" and 1 still differ.
+my $canonical = JSON::PP->new->canonical->allow_nonref;
+
+sub json_is {
+    my ($got, $expected, $name) = @_;
+    my $normalized = eval { $canonical->encode($canonical->decode($got)) };
+    is($normalized // "invalid JSON: $got", $canonical->encode($canonical->decode($expected)), $name);
+}
+
 # encode: array vs. object detection, nesting, scalar types.
 {
     my ($a, $b, $c) = run_lua(<<'LUA');
@@ -28,13 +40,13 @@ local mixed = JSON.encode({1, 2, foo = "bar"})
 return arr, obj, mixed
 LUA
     is($a, '[1,2,3]', 'a contiguous-from-1 table encodes as a JSON array');
-    is($b, '{"a":1,"b":"x"}', 'a table with string keys encodes as a JSON object');
-    is($c, '{"1":1,"2":2,"foo":"bar"}', 'a table with both integer and string keys falls back to an object (matches cjson.lua\'s own is_array check)');
+    json_is($b, '{"a":1,"b":"x"}', 'a table with string keys encodes as a JSON object');
+    json_is($c, '{"1":1,"2":2,"foo":"bar"}', 'a table with both integer and string keys falls back to an object (matches cjson.lua\'s own is_array check)');
 }
 
 {
     my ($s) = run_lua('local JSON = require "cjson"; return JSON.encode({nested = {1, 2}, flag = true, empty = {}})');
-    is($s, '{"nested":[1,2],"flag":true,"empty":[]}', 'nested tables, booleans, and an empty table (-> [])');
+    json_is($s, '{"nested":[1,2],"flag":true,"empty":[]}', 'nested tables, booleans, and an empty table (-> [])');
 }
 
 {
@@ -77,7 +89,7 @@ local encoded = JSON.encode(original)
 local decoded = JSON.decode(encoded)
 return JSON.encode(decoded)
 LUA
-    is($rt, '{"power":"on","temperature":24,"fan":[1,2,3]}', 'encode -> decode -> encode round-trips to the same JSON');
+    json_is($rt, '{"power":"on","temperature":24,"fan":[1,2,3]}', 'encode -> decode -> encode round-trips to the same JSON');
 }
 
 done_testing;

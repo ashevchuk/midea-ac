@@ -36,10 +36,15 @@ sub run_lua {
     is($hex_aa, 170, 'tonumber with an explicit base parses hex letters');
     is($hex_02, 2, 'tonumber with an explicit base still parses a digit-only pair correctly');
     is($bad, undef, 'tonumber with an explicit base returns nil for a digit out of that base');
+
+    my ($double_sign, $neg, $pos) = run_lua('return tonumber("-+10", 10), tonumber("-10", 16), tonumber("+10", 16)');
+    is($double_sign, undef, 'tonumber with an explicit base rejects a doubled sign');
+    is($neg, -16, 'tonumber with an explicit base accepts a single minus');
+    is($pos, 16, 'tonumber with an explicit base accepts a single plus');
 }
 
-# pairs, over a plain map table (insertion order, since that's our
-# documented deterministic choice).
+# pairs, over a plain map table (order follows LuaJIT's table layout and
+# is unspecified for string keys, so only the visited set is checked).
 {
     my ($count, $sum) = run_lua(<<'LUA');
 local t = {a = 1, b = 2, c = 3}
