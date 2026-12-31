@@ -258,18 +258,29 @@ script's own field names:
 ./bundled/ac-<yourmodel>.pl --ip 192.168.1.2 --set --power on --mode cool --temperature 24 --eco on
 ```
 
+The `--set` flags are the fields your model's protocol script reads, so
+they differ between models. `--help` lists them, read from the script
+itself, with the values or bounds the script checks:
+
+```sh
+./bundled/ac-<yourmodel>.pl --help
+ac-ng.pl --lua lua/<model>.lua --help
+```
+
+Typical ones:
+
 | Option | Values |
 |--------|--------|
 | `--power` | `on` / `off` |
-| `--mode` | `auto` `cool` `dry` `heat` `fan` |
-| `--temperature` | `16..30` (step 0.5) |
+| `--mode` | `auto` `cool` `dry` `heat` `fan` (some models add more) |
+| `--temperature` | the model's range, e.g. `16..30` (step 0.5) |
 | `--wind_speed` | `auto` `high` `medium` `low` `silent`, or a raw number |
-| `--eco` `--dry` `--ptc` `--tubro` (turbo) `--purifier` `--prevent_cold` `--power_saving` `--comfort_sleep` `--buzzer` `--wind_swing_lr` `--wind_swing_ud` … | `on` / `off` |
+| `--eco` `--dry` `--ptc` `--tubro` (turbo) `--purifier` `--prevent_cold` `--power_saving` `--comfort_sleep` `--wind_swing_lr` `--wind_swing_ud` … | `on` / `off` |
 
-Run with `--help` for the full flag list (~35 boolean fields). `--get` with
-no flags decodes every field the device reports, including extended
-properties (`security`, `self_clean`, `voice_control`, …) that
-`ac.pl --caps` can't see.
+A flag the script does not read is refused. `--get` with no flags decodes
+every field the device reports, including extended properties
+(`security`, `self_clean`, `voice_control`, …) that `ac.pl --caps` can't
+see.
 
 ### Doing it by hand
 
